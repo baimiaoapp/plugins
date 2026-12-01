@@ -25,7 +25,7 @@ credit use before calling; the OAuth grant supplies upload consent, so there is 
 confirmation field. Start calls return immediately with a task ID. Poll `get_baimiao_task`, then
 use `save_baimiao_result` with a new absolute path for a completed file result. Never place
 authentication or upload-signature data in tool arguments.
-Access tokens refresh automatically. Call `login_baimiao` only for `login_required: true`,
+Access tokens renew on use when `auto_refresh` is true. A read-only credential remains usable until its access token expires. Call `login_baimiao` only for `login_required: true`,
 `AUTH_REQUIRED`, or `OAUTH_REAUTH_REQUIRED`. The user approves access in the system browser. Never ask the user to paste a token or authorization code. `logout_baimiao` removes
 the locally stored OAuth credential.
 

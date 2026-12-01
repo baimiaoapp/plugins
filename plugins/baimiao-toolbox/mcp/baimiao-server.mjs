@@ -58,7 +58,7 @@ const tools = [
   },
   {
     name: 'get_baimiao_auth_status',
-    description: 'Check login_required. Access tokens refresh automatically on use. access_token_expires_at (also returned as expires_at) is the current access token deadline. Continue the task when authenticated.',
+    description: 'Check login_required. auto_refresh indicates whether this store can renew the token. A read-only store can use a valid token until its deadline. access_token_expires_at (also returned as expires_at) is the current access token deadline. Continue the task when authenticated.',
     inputSchema: objectSchema({}),
     annotations: { ...readAnnotations, openWorldHint: false },
   },
@@ -141,7 +141,7 @@ export async function createBaimiaoServer({
         return result(request.id, {
           protocolVersion: negotiateProtocolVersion(request.params?.protocolVersion),
           capabilities: { tools: {} },
-          serverInfo: { name: 'baimiao-toolbox', version: '0.6.2' },
+          serverInfo: { name: 'baimiao-toolbox', version: '0.6.3' },
         })
       }
       if (request.method === 'notifications/initialized') return null

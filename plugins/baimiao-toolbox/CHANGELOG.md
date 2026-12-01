@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.3
+
+- Treat ambiguous business errors from paid OCR, conversion, and translation submissions as unsafe
+  to retry. Credits may already have been charged even if preparing the result failed.
+- Report read-only credentials with `auto_refresh: false` and the current access token deadline.
+  After expiry, report the storage issue so agents can request write access or a renewed credential.
+- Recover legacy OAuth lock files on Linux using kernel process information, including on hosts
+  without `ps`.
+- Reject POSIX credential files that remain writable by the group or other users after a permission
+  repair attempt. Private read-only credentials remain usable.
+
 ## 0.6.2
 
 - Flag uncertain paid OCR, conversion, and translation submissions when a response is lost. The

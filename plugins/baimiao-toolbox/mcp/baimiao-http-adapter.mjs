@@ -166,7 +166,8 @@ async function requestData(fetch_impl, url, init, timeout_ms, oauth_client) {
     throw error
   }
   if (envelope?.code !== 200 || !envelope.data || typeof envelope.data !== 'object') {
-    if (submission && (envelope?.code == null || envelope.code === 200)) throw unknownSubmission()
+    // The same business error envelope can be returned before or after debiting credits.
+    if (submission) throw unknownSubmission()
     throw publicError('REMOTE_TASK_REJECTED', safeMessage(envelope?.message, 'The Baimiao service rejected the request.'))
   }
   return envelope.data

@@ -253,7 +253,7 @@ try {
     },
   })
   const initializedContract = await contractServer.handleRequest({ jsonrpc: '2.0', id: 100, method: 'initialize' })
-  assert.equal(initializedContract.result.serverInfo.version, '0.6.2')
+  assert.equal(initializedContract.result.serverInfo.version, '0.6.3')
   const contractTools = await contractServer.handleRequest({ jsonrpc: '2.0', id: 101, method: 'tools/list' })
   const translationTool = contractTools.result.tools.find((tool) => tool.name === 'start_baimiao_translation')
   assert.deepEqual(translationTool.inputSchema.properties.target_language.enum, [

@@ -15,18 +15,44 @@ let selfIdentity
 // the native process query returns the start time. No credential enters the query.
 async function processIdentity(pid) {
   if (process.platform === 'linux') {
-    const [bootId, processStat] = await Promise.all([
-      readFile('/proc/sys/kernel/random/boot_id', 'utf8'), readFile(`/proc/${pid}/stat`, 'utf8'),
+    const [bootId, ticks] = await Promise.all([
+      readFile('/proc/sys/kernel/random/boot_id', 'utf8'), linuxStartTicks(pid, '/proc'),
     ])
-    // Fields following the parenthesized comm start at field 3. starttime is field 22.
-    const ticks = processStat.slice(processStat.lastIndexOf(')') + 2).split(' ')[19]
-    if (!/^\d+$/.test(ticks)) throw new Error('Invalid process start time.')
     return `${bootId.trim()}-${ticks}`
   }
   return String(await processStartMs(pid))
 }
 
+async function linuxStartTicks(pid, procRoot) {
+  const processStat = await readFile(path.join(procRoot, String(pid), 'stat'), 'utf8')
+  // The comm field is parenthesized and may contain spaces and closing parentheses.
+  const ticks = processStat.slice(processStat.lastIndexOf(')') + 2).split(' ')[19]
+  if (!/^\d+$/.test(ticks) || !Number.isSafeInteger(Number(ticks))) throw new Error('Invalid process start time.')
+  return Number(ticks)
+}
+
+export async function linuxProcessStartMs(pid, procRoot = '/proc') {
+  const [ticks, systemStat, auxv] = await Promise.all([
+    linuxStartTicks(pid, procRoot), readFile(path.join(procRoot, 'stat'), 'utf8'),
+    readFile(path.join(procRoot, 'self', 'auxv')),
+  ])
+  const boot = /^btime (\d+)$/m.exec(systemStat)
+  if (!boot) throw new Error('Linux boot time is unavailable.')
+  // Linux auxv entries are pairs of native unsigned longs. AT_CLKTCK is the
+  // kernel-supplied rate for /proc/<pid>/stat, including on non-100 Hz ABIs.
+  const Word = process.arch.includes('64') || process.arch === 's390x' ? BigUint64Array : Uint32Array
+  const words = new Word(Uint8Array.from(auxv).buffer)
+  for (let i = 0; i + 1 < words.length && Number(words[i]) !== 0; i += 2) {
+    if (Number(words[i]) !== 17) continue
+    const hz = Number(words[i + 1])
+    if (Number.isSafeInteger(hz) && hz > 0) return Number(boot[1]) * 1000 + ticks * 1000 / hz
+    break
+  }
+  throw new Error('Linux clock tick rate is unavailable.')
+}
+
 async function processStartMs(pid) {
+  if (process.platform === 'linux') return linuxProcessStartMs(pid)
   if (process.platform === 'win32') {
     const { stdout } = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
       `[DateTimeOffset]::new((Get-Process -Id ${pid} -ErrorAction Stop).StartTime).ToUnixTimeMilliseconds()`],
@@ -34,7 +60,7 @@ async function processStartMs(pid) {
     if (!/^\d+$/.test(stdout.trim())) throw new Error('Invalid process start time.')
     return Number(stdout.trim())
   }
-  const { stdout } = await exec('ps', ['-p', String(pid), '-o', 'lstart='], {
+  const { stdout } = await exec(process.platform === 'darwin' ? '/bin/ps' : 'ps', ['-p', String(pid), '-o', 'lstart='], {
     env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' }, timeout: 5000,
   })
   const start = Date.parse(`${stdout.trim()} GMT`)

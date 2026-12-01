@@ -8,6 +8,8 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, unlink, utimes, wri
 import os from 'node:os'
 import path from 'node:path'
 
+import { linuxProcessStartMs } from '../mcp/credential-lock.mjs'
+import { createBaimiaoServer } from '../mcp/baimiao-server.mjs'
 import { createAdapter } from '../mcp/baimiao-http-adapter.mjs'
 import { createCredentialStore, createOAuthClient, createPkce } from '../mcp/baimiao-oauth.mjs'
 
@@ -158,6 +160,8 @@ try {
   assert.equal((await rolling_client.status()).login_required, false)
   assert.equal(rotation, 3)
 
+  await testLinuxLegacyClock()
+  await testCredentialPermissions(saved)
   await testReadOnlyCredentials(saved)
   await testSharedProcesses(saved)
 
@@ -230,11 +234,12 @@ try {
   const forbidden = createAdapter({ fetch_impl: async () => new Response(null, { status: 403 }), oauth_client: api_oauth })
   await assert.rejects(forbidden.getTask({ task_id: 'forbidden' }), { code: 'REMOTE_ACCESS_DENIED' })
   assert.equal((await api_oauth.status()).login_required, false)
+  await testChargedBusinessError(api_fetch, api_oauth)
   await testSubmissionTimeouts(api_fetch, api_oauth)
   if (previous_api_base === undefined) delete process.env.BAIMIAO_MCP_API_BASE_URL
   else process.env.BAIMIAO_MCP_API_BASE_URL = previous_api_base
 
-  process.stdout.write(`${JSON.stringify({ ok: true, firstAuthorization: true, rollingExpiry: true, sharedProcesses: true, crashRecovery: true, reusedPid: true, readOnlyCredentials: true, submissionOutcomeUnknown: true, refresh: true, rotation: true, retainedRefreshToken: true, concurrentRefresh: true, single401Retry: true, reauthorize: true, denied: true, tokenRedaction: true })}\n`)
+  process.stdout.write(`${JSON.stringify({ ok: true, firstAuthorization: true, chargedBusinessError: true, credentialPermissions: true, linuxLegacyClock: true, rollingExpiry: true, sharedProcesses: true, crashRecovery: true, reusedPid: true, readOnlyCredentials: true, submissionOutcomeUnknown: true, refresh: true, rotation: true, retainedRefreshToken: true, concurrentRefresh: true, single401Retry: true, reauthorize: true, denied: true, tokenRedaction: true })}\n`)
 } finally {
   await rm(root, { recursive: true, force: true })
 }
@@ -273,7 +278,8 @@ async function testSharedProcesses(saved) {
   const local_resource = origin + '/mcp'
   const children = []
   function start(operation) {
-    const child = fork(new URL('./fixtures/oauth-process.mjs', import.meta.url), [operation, storage.path, local_resource], { timeout: 10_000 })
+    const env = process.platform === 'win32' ? process.env : { ...process.env, PATH: root }
+    const child = fork(new URL('./fixtures/oauth-process.mjs', import.meta.url), [operation, storage.path, local_resource], { env, timeout: 10_000 })
     children.push(child)
     return child
   }
@@ -332,7 +338,12 @@ async function testReadOnlyCredentials(saved) {
   await chmod(directory, 0o500)
   try {
     const fileClient = createOAuthClient({ storage, resource_url: resource, client_id: 'test-client', now: () => now })
-    assert.equal((await fileClient.status()).authenticated, true)
+    const initial = await fileClient.status()
+    assert.equal(initial.authenticated, true)
+    if (process.getuid?.() > 0 && process.platform !== 'win32') {
+      assert.equal(initial.auto_refresh, false)
+      assert.equal(initial.reason, 'credential_store_read_only')
+    }
     assert.equal((await fileClient.login()).login_required, false)
     assert((await fileClient.getAuthorizationHeaders()).authorization === `Bearer ${saved.access_token}`)
     assert.deepEqual(await readdir(directory), ['oauth.json'])
@@ -350,10 +361,20 @@ async function testReadOnlyCredentials(saved) {
     assert.equal((await client.login()).login_required, false)
     assert((await client.getAuthorizationHeaders()).authorization === `Bearer ${saved.access_token}`)
     assert.equal(lockAttempts, 0)
-    now = start + 59_000
-    assert.equal((await client.status()).authenticated, true)
+    now = start + 50_000
+    const limited = await client.status()
+    assert.equal(limited.reason, 'credential_store_read_only')
+    assert.equal(limited.auto_refresh, false)
+    assert.equal(limited.login_required, false)
+    assert.equal(limited.authenticated, true)
+    assert.equal(limited.access_token_expires_at, new Date(start + 60_000).toISOString())
+    assert((await client.getAuthorizationHeaders()).authorization === `Bearer ${saved.access_token}`)
+    assert.deepEqual(await client.login(), limited)
     now = start + 60_000
-    await assert.rejects(client.getAuthorizationHeaders(), { code: 'EROFS' })
+    const expired = { ...limited, authenticated: false }
+    assert.deepEqual(await client.status(), expired)
+    assert.deepEqual(await client.login(), expired)
+    await assert.rejects(client.getAuthorizationHeaders(), { code: 'OAUTH_STORE_READ_ONLY' })
     let checkedWritable = false
     const mountedFile = createOAuthClient({
       storage: {
@@ -367,7 +388,9 @@ async function testReadOnlyCredentials(saved) {
       resource_url: resource, client_id: 'test-client', now: () => now,
       fetch_impl: () => assert.fail('Attempted to rotate a read-only credential'),
     })
-    await assert.rejects(mountedFile.status(), { code: 'EACCES' })
+    assert.deepEqual(await mountedFile.status(), expired)
+    await assert.rejects(mountedFile.getAuthorizationHeaders(), { code: 'OAUTH_STORE_READ_ONLY' })
+    await assert.rejects(mountedFile.refreshAfterUnauthorized(), { code: 'OAUTH_STORE_READ_ONLY' })
     assert(checkedWritable)
     assert((await readFile(storage.path)).equals(before))
     assert.deepEqual(await readdir(directory), ['oauth.json'])
@@ -398,8 +421,77 @@ async function testSubmissionTimeouts(apiFetch, oauth) {
       error.code === 'SUBMISSION_OUTCOME_UNKNOWN' && error.details.retryable === false)
     assert.equal(paidRequests, 1)
   }
+  const rejectedBeforeAcceptance = createAdapter({ oauth_client: oauth, fetch_impl: async (url, init) =>
+    String(url).endsWith('/pdf/convert') ? new Response(null, { status: 402 }) : apiFetch(url, init) })
+  await assert.rejects(rejectedBeforeAcceptance.submit({ operation: 'conversion', input, options: { format: 'docx' } }),
+    { code: 'INSUFFICIENT_CREDITS' })
+  const failedPoll = createAdapter({ oauth_client: oauth, fetch_impl: async () => Response.json({ code: 500, data: {} }) })
+  await assert.rejects(failedPoll.getTask({ task_id: 'existing' }), { code: 'REMOTE_TASK_REJECTED' })
   const timeout = () => { throw new DOMException('Timed out', 'TimeoutError') }
   const interrupted = createAdapter({ oauth_client: oauth, fetch_impl: timeout })
   await assert.rejects(interrupted.getTask({ task_id: 'existing' }), { code: 'REMOTE_TIMEOUT' })
   await assert.rejects(interrupted.submit({ operation: 'ocr', input, options: { kind: 'text' } }), { code: 'REMOTE_TIMEOUT' })
+}
+
+async function testChargedBusinessError(apiFetch, oauth) {
+  const imagePath = path.join(root, 'paid-table.png')
+  await writeFile(imagePath, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jqi8AAAAASUVORK5CYII=', 'base64'))
+  let credits = 10
+  let charges = 0
+  const adapter = createAdapter({ oauth_client: oauth, fetch_impl: async (url, init) => {
+    if (!String(url).endsWith('/ocr/table')) return apiFetch(url, init)
+    // Match the paid service's order: debit succeeds, then preparing the result fails.
+    credits -= 2
+    charges += 1
+    return Response.json({ code: 500, message: 'Table result URL unavailable', data: {} }, { status: 200 })
+  } })
+  const server = await createBaimiaoServer({ adapter })
+  const { result } = await server.handleRequest({ id: 1, method: 'tools/call', params: {
+    name: 'start_baimiao_ocr', arguments: { kind: 'table', input_path: imagePath },
+  } })
+  assert.equal(result.isError, true)
+  assert.equal(result.structuredContent.error.code, 'SUBMISSION_OUTCOME_UNKNOWN')
+  assert.equal(result.structuredContent.error.retryable, false)
+  assert.equal(charges, 1)
+  assert.equal(credits, 8)
+}
+
+async function testLinuxLegacyClock() {
+  const proc = path.join(root, 'proc')
+  await mkdir(path.join(proc, 'self'), { recursive: true })
+  await mkdir(path.join(proc, '123'))
+  await writeFile(path.join(proc, 'stat'), 'cpu 9000 8000 0 0\nbtime 1600000000\n')
+  const pidStat = `123 (name with ) space) S ${Array(18).fill('0').join(' ')} 875 0\n`
+  await writeFile(path.join(proc, '123', 'stat'), pidStat)
+  const words = [6, 4096, 17, 250, 0, 0]
+  const auxv = process.arch.includes('64') || process.arch === 's390x'
+    ? BigUint64Array.from(words, BigInt) : Uint32Array.from(words)
+  await writeFile(path.join(proc, 'self', 'auxv'), Buffer.from(auxv.buffer))
+  assert.equal(await linuxProcessStartMs(123, proc), 1600000003500)
+  await writeFile(path.join(proc, 'self', 'auxv'), Buffer.alloc(16))
+  await assert.rejects(linuxProcessStartMs(123, proc), /clock tick rate/)
+}
+
+async function testCredentialPermissions(saved) {
+  if (process.platform === 'win32') return // POSIX group/other permission bits
+  const credential_path = path.join(root, 'permissions', 'oauth.json')
+  const storage = createCredentialStore({ credential_path })
+  await storage.write(saved)
+  await chmod(credential_path, 0o422)
+  assert((await storage.read()).access_token === saved.access_token)
+  assert.equal((await stat(credential_path)).mode & 0o777, 0o400)
+
+  for (const [mode, code] of [[0o620, 'EPERM'], [0o402, 'EACCES'], [0o666, 'EROFS']]) {
+    let closed = false
+    const unsafe = createCredentialStore({ credential_path, open_for_read: async () => ({
+      stat: async () => ({ isFile: () => true, mode }),
+      chmod: async () => { throw Object.assign(new Error('Permission denied'), { code }) },
+      readFile: () => assert.fail('Unsafe credentials must be rejected before reading content'),
+      close: async () => { closed = true },
+    }) })
+    const client = createOAuthClient({ storage: unsafe, resource_url: resource, client_id: 'test-client' })
+    await assert.rejects(client.getAuthorizationHeaders(), { code: 'OAUTH_UNSAFE_CREDENTIAL_PERMISSIONS' })
+    assert(closed)
+    await assert.rejects(client.login(), { code: 'OAUTH_UNSAFE_CREDENTIAL_PERMISSIONS' })
+  }
 }

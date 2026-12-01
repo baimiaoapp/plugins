@@ -32,10 +32,13 @@ formats, result formats, download limits, translation language codes, or exact w
 
 ## Handle Authentication And Browser Fallback
 
-Continue submissions, polling, and downloads under the existing grant. Access tokens refresh
-automatically on use, including during long batches. In `get_baimiao_auth_status`,
+Continue submissions, polling, and downloads under the existing grant. When `auto_refresh: true`,
+access tokens renew on use, including during long batches. In `get_baimiao_auth_status`,
 `access_token_expires_at` (also returned as `expires_at`) describes only the current access token.
-When `authenticated: true`, continue the task without predicting a logout or scheduling a login.
+With `reason: "credential_store_read_only"`, the current token is usable until that deadline
+while `authenticated: true`. Once it expires or a call returns `OAUTH_STORE_READ_ONLY`, report that
+the credential owner must enable writes or provide a renewed credential. Keep browser login closed.
+For `OAUTH_UNSAFE_CREDENTIAL_PERMISSIONS`, ask the owner to remove group and other write access.
 
 Call `login_baimiao` only when the status reports `login_required: true` or a tool returns
 `AUTH_REQUIRED` or `OAUTH_REAUTH_REQUIRED`. The system browser handles consent and the local
@@ -45,7 +48,7 @@ or the user declines consent, report the outcome and stop the login flow. Use `l
 Retry status checks and downloads after transient failures. Retry a start tool only when the
 failure confirms the paid request was never accepted, such as an authorization failure before
 submission. If a start call times out, loses its response, or returns `SUBMISSION_OUTCOME_UNKNOWN`,
-the service may already be processing the file. Poll an available task ID or check the account's
+the service may already have processed the file and charged credits, even when it returned a business error. Poll an available task ID or check the account's
 task history. If the outcome cannot be verified, report it and stop. Do not automatically submit
 the file again through MCP or the browser.
 

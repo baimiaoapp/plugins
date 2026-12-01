@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, chmod, mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises'
+import { access, chmod, mkdir, open, rename, unlink } from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -42,15 +42,15 @@ export function createOAuthClient({
 
   return {
     async login() {
-      const existing = await currentStatus(usableCredential)
+      const existing = await currentStatus()
       if (!existing.login_required) return existing
       return exclusive(async () => {
-        const status = await currentStatus(currentCredential)
+        const status = await currentStatus({ locked: true })
         return status.login_required ? authorizeInBrowser() : status
       })
     },
 
-    status() { return currentStatus(usableCredential) },
+    status() { return currentStatus() },
 
     logout() {
       return exclusive(async () => {
@@ -70,12 +70,18 @@ export function createOAuthClient({
     },
 
     async getAuthorizationHeaders() {
-      const credential = await usableCredential()
+      const { credential, readOnly } = await usableCredential()
+      if (readOnly && credential.expires_at <= now()) throw readOnlyStoreError()
       return { authorization: `Bearer ${credential.access_token}` }
     },
 
-    refreshAfterUnauthorized(rejected_authorization) {
-      return exclusive(async () => { await currentCredential(rejected_authorization, true) })
+    async refreshAfterUnauthorized(rejected_authorization) {
+      try {
+        await exclusive(async () => { await currentCredential(rejected_authorization, true) })
+      } catch (error) {
+        if (isReadOnlyError(error)) throw readOnlyStoreError()
+        throw error
+      }
     },
   }
 
@@ -84,19 +90,33 @@ export function createOAuthClient({
     const credential = await storage.read()
     if (!credential) throw needs_reauthorization ? reauthorizationRequired() : authRequired()
     const valid = validCredentialBoundary(credential, resource, client_id)
-    if (valid && credential.expires_at > now() + EXPIRY_SKEW_MS) return credential
+    if (valid && credential.expires_at > now() + EXPIRY_SKEW_MS) return { credential }
     try {
-      return await exclusive(currentCredential)
+      return { credential: await exclusive(currentCredential) }
     } catch (error) {
       // A read-only mount can still use the token during its early-refresh window.
-      if (valid && credential.expires_at > now() && ['EACCES', 'EPERM', 'EROFS'].includes(error.code)) return credential
+      if (valid && isReadOnlyError(error)) return { credential, readOnly: true }
       throw error
     }
   }
 
-  async function currentStatus(getCredential) {
+  async function currentStatus({ locked = false } = {}) {
     try {
-      return authenticatedStatus(await getCredential())
+      const snapshot = locked ? { credential: await currentCredential() } : await usableCredential()
+      const { credential } = snapshot
+      let readOnly = snapshot.readOnly
+      if (!readOnly) {
+        try { await storage.checkRefreshWritable?.() } catch (error) {
+          if (error.code === 'ENOENT') throw authRequired()
+          if (!isReadOnlyError(error)) throw error
+          readOnly = true
+        }
+      }
+      const status = authenticatedStatus(credential)
+      if (readOnly) {
+        return { ...status, authenticated: credential.expires_at > now(), auto_refresh: false, reason: 'credential_store_read_only' }
+      }
+      return status
     } catch (error) {
       if (error.code !== 'AUTH_REQUIRED' && error.code !== 'OAUTH_REAUTH_REQUIRED') throw error
       return {
@@ -198,6 +218,13 @@ export function createOAuthClient({
   }
 }
 
+function isReadOnlyError(error) { return ['EACCES', 'EPERM', 'EROFS'].includes(error?.code) }
+
+function readOnlyStoreError() {
+  const message = 'The credential store is read-only. Restore write access to refresh the Baimiao access token.'
+  return Object.assign(new Error(message), { code: 'OAUTH_STORE_READ_ONLY', publicMessage: message })
+}
+
 function authenticatedStatus(credential) {
   const access_token_expires_at = new Date(credential.expires_at).toISOString()
   return {
@@ -206,7 +233,7 @@ function authenticatedStatus(credential) {
   }
 }
 
-export function createCredentialStore({ credential_path = defaultCredentialPath(), random_bytes = randomBytes } = {}) {
+export function createCredentialStore({ credential_path = defaultCredentialPath(), random_bytes = randomBytes, open_for_read = open } = {}) {
   if (!path.isAbsolute(credential_path)) throw new Error('Credential path must be absolute.')
   return {
     path: credential_path,
@@ -217,18 +244,29 @@ export function createCredentialStore({ credential_path = defaultCredentialPath(
     },
     async read() {
       let contents
+      let handle
       try {
-        const info = await stat(credential_path)
+        handle = await open_for_read(credential_path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+        const info = await handle.stat()
         if (!info.isFile()) return null
-        if (process.platform !== 'win32' && (info.mode & 0o200) && (info.mode & 0o077)) {
-          try { await chmod(credential_path, 0o600) } catch (error) {
-            if (!['EROFS', 'EPERM', 'EACCES'].includes(error.code)) throw error
+        if (process.platform !== 'win32' && (info.mode & 0o077)) {
+          // Harden the same inode we will read. Preserve an owner's read-only mode.
+          if ((info.mode & 0o200) || (info.mode & 0o022)) {
+            try { await handle.chmod(0o400 | (info.mode & 0o200)) } catch (error) {
+              if (!isReadOnlyError(error)) throw error
+            }
+          }
+          if ((await handle.stat()).mode & 0o022) {
+            const message = 'Baimiao credentials are writable by another user. Restrict file permissions before use.'
+            throw Object.assign(new Error(message), { code: 'OAUTH_UNSAFE_CREDENTIAL_PERMISSIONS', publicMessage: message })
           }
         }
-        contents = await readFile(credential_path, 'utf8')
+        contents = await handle.readFile('utf8')
       } catch (error) {
         if (error?.code === 'ENOENT') return null
         throw error
+      } finally {
+        await handle?.close()
       }
       try {
         const value = JSON.parse(contents)
