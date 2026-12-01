@@ -42,7 +42,8 @@ the service has already refused this token even if its deadline is in the future
 
 If `OAUTH_SAVE_PENDING` is returned, the issuer has already refreshed the credential. Keep the MCP
 process running, resolve the storage error, then call `get_baimiao_auth_status` in that same process
-to retry saving the new credential before resuming work.
+to retry saving the new credential before resuming work. If another instance reports `OAUTH_BUSY`
+during recovery, finish the save in the instance that reported `OAUTH_SAVE_PENDING`, then retry.
 For `OAUTH_UNSAFE_CREDENTIAL_PERMISSIONS`, ask the owner to remove group and other write access.
 
 Call `login_baimiao` only when the status reports `login_required: true` or a tool returns

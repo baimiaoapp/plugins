@@ -160,6 +160,10 @@ try {
   assert.equal((await rolling_client.status()).login_required, false)
   assert.equal(rotation, 3)
 
+  await testPendingPeer(saved, refresh_fetch)
+  await testInterruptedLockCleanup(saved, refresh_fetch)
+  await testRejectionStorageErrors(saved, refresh_fetch, 'read')
+  await testRejectionStorageErrors(saved, refresh_fetch, 'logout')
   await testPendingRotation(saved, refresh_fetch)
   await testRejectedReadOnlyAccess(saved, refresh_fetch)
   await testRejectedRetry(saved, refresh_fetch)
@@ -242,7 +246,7 @@ try {
   if (previous_api_base === undefined) delete process.env.BAIMIAO_MCP_API_BASE_URL
   else process.env.BAIMIAO_MCP_API_BASE_URL = previous_api_base
 
-  process.stdout.write(`${JSON.stringify({ ok: true, firstAuthorization: true, pendingRotation: true, rejectedReadOnlyAccess: true, chargedBusinessError: true, credentialPermissions: true, linuxLegacyClock: true, rollingExpiry: true, sharedProcesses: true, crashRecovery: true, reusedPid: true, readOnlyCredentials: true, submissionOutcomeUnknown: true, refresh: true, rotation: true, retainedRefreshToken: true, concurrentRefresh: true, single401Retry: true, reauthorize: true, denied: true, tokenRedaction: true })}\n`)
+  process.stdout.write(`${JSON.stringify({ ok: true, firstAuthorization: true, pendingRotation: true, pendingRotationPeer: true, interruptedLockCleanup: true, rejectedTokenReadFailure: true, rejectedTokenLogoutFailure: true, rejectedReadOnlyAccess: true, chargedBusinessError: true, credentialPermissions: true, linuxLegacyClock: true, rollingExpiry: true, sharedProcesses: true, crashRecovery: true, reusedPid: true, readOnlyCredentials: true, submissionOutcomeUnknown: true, refresh: true, rotation: true, retainedRefreshToken: true, concurrentRefresh: true, single401Retry: true, reauthorize: true, denied: true, tokenRedaction: true })}\n`)
 } finally {
   await rm(root, { recursive: true, force: true })
 }
@@ -322,6 +326,21 @@ async function testSharedProcesses(saved) {
     for (const [code] of await completed) assert.equal(code, 0)
     assert.equal(refresh_count, 1)
     assert((await storage.read()).expires_at > Date.now())
+
+    // A crashed rotation owner loses its in-memory credential. Reclaim its ticket
+    // and let the issuer decide whether the grant can still be used.
+    await storage.write({ ...saved, issuer: origin, audience: local_resource, expires_at: 0 })
+    refresh_count = 0
+    const pendingOwner = start('pending-owner')
+    const [pending] = await once(pendingOwner, 'message', { signal: AbortSignal.timeout(10_000) })
+    assert.equal(pending, 'pending')
+    const exited = once(pendingOwner, 'exit')
+    pendingOwner.kill('SIGKILL')
+    await exited
+    const survivor = createOAuthClient({ storage, resource_url: local_resource, client_id: 'test-client' })
+    assert.equal((await survivor.status()).reason, 'reauthorize')
+    assert.equal(refresh_count, 2)
+    assert.deepEqual(await readdir(directory), [])
   } finally {
     for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill()
     server.closeAllConnections()
@@ -515,9 +534,9 @@ async function testPendingRotation(saved, discoveryFetch) {
       resource_url: resource, client_id: 'test-client',
       storage: {
         ...disk,
-        withLock(operation) {
+        withLock(operation, rotation) {
           if (lockFull) throw Object.assign(new Error('Cannot create lock'), { code: 'ENOSPC' })
-          return disk.withLock(operation)
+          return disk.withLock(operation, rotation)
         },
         async checkRefreshWritable() {
           if (storeReadOnly) throw Object.assign(new Error('Read-only'), { code: 'EROFS' })
@@ -572,6 +591,7 @@ async function testPendingRotation(saved, discoveryFetch) {
       }
     }
     assert.equal(exchanges, 1)
+    assert.deepEqual(await readdir(disk.path + '.lock'), [])
   }
 }
 
@@ -658,4 +678,112 @@ async function testRejectedRetry(saved, discoveryFetch) {
   await assert.rejects(poll(), { code: 'OAUTH_STORE_READ_ONLY' })
   assert.equal(requests, 2)
   assert.equal(exchanges, 1)
+}
+
+async function testPendingPeer(saved, discoveryFetch) {
+  const disk = createCredentialStore({ credential_path: path.join(root, 'pending-peer', 'oauth.json') })
+  await disk.write({ ...saved, expires_at: 0 })
+  let writable = false
+  let exchanges = 0
+  const options = { resource_url: resource, client_id: 'test-client', fetch_impl: async (url, init) => {
+    if (String(url) !== endpoints.token) return discoveryFetch(url, init)
+    if (++exchanges > 1) return Response.json({ error: 'invalid_grant' }, { status: 400 })
+    return Response.json({ access_token: randomBytes(32).toString('hex'), refresh_token: randomBytes(32).toString('hex'),
+      token_type: 'Bearer', expires_in: 1800 })
+  } }
+  const owner = createOAuthClient({ ...options, storage: { ...disk, async write(value) {
+    if (!writable) throw Object.assign(new Error('Cannot save'), { code: 'ENOSPC' })
+    await disk.write(value)
+  } } })
+  const peer = createOAuthClient({ ...options, storage: createCredentialStore({ credential_path: disk.path }) })
+  await assert.rejects(owner.status(), { code: 'OAUTH_SAVE_PENDING' })
+  writable = true
+  const child = fork(new URL('./fixtures/oauth-process.mjs', import.meta.url),
+    ['pending-peer', disk.path, resource], { timeout: 10_000 })
+  const [code] = await once(child, 'exit')
+  assert.equal(code, 0)
+  await assert.rejects(peer.status(), { code: 'OAUTH_BUSY' })
+  assert.equal(exchanges, 1)
+  assert((await disk.read()).refresh_token === saved.refresh_token)
+  assert.equal((await owner.status()).authenticated, true)
+  assert.equal((await peer.status()).authenticated, true)
+  assert((await disk.read()).refresh_token !== saved.refresh_token)
+  assert.equal(exchanges, 1)
+}
+
+async function testInterruptedLockCleanup(saved, discoveryFetch) {
+  if (process.platform === 'win32' || process.getuid?.() === 0) return
+  const disk = createCredentialStore({ credential_path: path.join(root, 'lock-cleanup', 'oauth.json') })
+  const lock = disk.path + '.lock'
+  await disk.write({ ...saved, expires_at: 0 })
+  let exchanges = 0
+  const client = createOAuthClient({ storage: disk, resource_url: resource, client_id: 'test-client',
+    fetch_impl: async (url, init) => {
+      if (String(url) !== endpoints.token) return discoveryFetch(url, init)
+      exchanges++
+      await chmod(lock, 0o500)
+      await chmod(disk.path, 0o400)
+      return discoveryFetch(url, init)
+    },
+  })
+  try {
+    await assert.rejects(client.status(), { code: 'OAUTH_SAVE_PENDING' })
+  } finally {
+    await chmod(lock, 0o700)
+    await chmod(disk.path, 0o600)
+  }
+  assert.equal((await readdir(lock)).length, 1)
+  // Fail immediately if an acquisition waits on a ticket its owner has finished using.
+  const clock = Date.now
+  let accelerated = clock()
+  Date.now = () => (accelerated += 600_000)
+  try {
+    assert.equal((await client.status()).authenticated, true)
+    assert.deepEqual(await readdir(lock), [])
+    // A cleanup-only failure must preserve the original operation error as well.
+    const original = new Error('Operation interrupted')
+    try {
+      await assert.rejects(disk.withLock(async () => {
+        await chmod(lock, 0o500)
+        throw original
+      }), error => error === original)
+    } finally { await chmod(lock, 0o700) }
+    assert.equal((await readdir(lock)).length, 1)
+    assert.equal(await disk.withLock(() => 'recovered'), 'recovered')
+    assert.deepEqual(await readdir(lock), [])
+  } finally { Date.now = clock }
+  assert.equal(exchanges, 1)
+}
+
+async function testRejectionStorageErrors(saved, discoveryFetch, failure) {
+  const disk = createCredentialStore({ credential_path: path.join(root, 'rejection-' + failure, 'oauth.json') })
+  await disk.write({ ...saved, expires_at: Date.now() + 600_000 })
+  const denied = () => Object.assign(new Error('Storage unavailable'), { code: 'EACCES' })
+  let failRead = false
+  let requests = 0
+  const oauth = createOAuthClient({ resource_url: resource, client_id: 'test-client', fetch_impl: discoveryFetch,
+    storage: {
+      ...disk,
+      read() {
+        if (failRead) throw denied()
+        return disk.read()
+      },
+      checkRefreshWritable() { throw denied() },
+      clear() { throw denied() },
+    },
+  })
+  const adapter = createAdapter({ oauth_client: oauth, fetch_impl: () => {
+    requests++
+    failRead = failure === 'read'
+    return new Response(null, { status: 401 })
+  } })
+  const poll = () => adapter.getTask({ task_id: 'existing' })
+  await assert.rejects(poll(), { code: failure === 'read' ? 'EACCES' : 'OAUTH_STORE_READ_ONLY' })
+  failRead = false
+  if (failure === 'logout') await assert.rejects(oauth.logout(), { code: 'EACCES' })
+  const status = await oauth.status()
+  assert.equal(status.access_token_rejected, true)
+  assert.equal(status.authenticated, false)
+  await assert.rejects(poll(), { code: 'OAUTH_STORE_READ_ONLY' })
+  assert.equal(requests, 1)
 }

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.5
+
+- Keep the shared credential lock until the instance that rotated the OAuth token can save it.
+  Other instances can resume with the saved credential without exchanging the spent grant.
+- Recover in the same MCP process after the lock directory becomes writable again. A failed
+  lock cleanup preserves the original error and can be retried.
+- Remember an HTTP 401 even if reading the credential fails. A failed logout also keeps the
+  rejection in effect, so subsequent calls cannot resend the rejected token.
+
 ## 0.6.4
 
 - Keep rotated OAuth credentials in the running MCP process if saving fails. After storage

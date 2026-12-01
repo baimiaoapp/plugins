@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createCredentialStore, createOAuthClient } from '../../mcp/baimiao-oauth.mjs'
 
@@ -8,6 +9,18 @@ if (operation === 'hold-lock') {
     process.send('locked')
     await delay(10_000)
   })
+} else if (operation === 'pending-peer') {
+  const peer = createOAuthClient({ storage, resource_url, client_id: 'test-client',
+    fetch_impl: () => assert.fail('A peer must wait for the pending save before contacting the issuer') })
+  await assert.rejects(peer.status(), { code: 'OAUTH_BUSY' })
+  process.disconnect()
+} else if (operation === 'pending-owner') {
+  const oauth = createOAuthClient({ storage: { ...storage, write() {
+    throw Object.assign(new Error('Cannot save rotated credential'), { code: 'ENOSPC' })
+  } }, resource_url, client_id: 'test-client' })
+  await assert.rejects(oauth.status(), { code: 'OAUTH_SAVE_PENDING' })
+  process.send('pending')
+  await new Promise(resolve => process.once('message', resolve))
 } else {
   const oauth = createOAuthClient({ storage, resource_url, client_id: 'test-client' })
   process.send('ready')

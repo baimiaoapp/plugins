@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 
 const exec = promisify(execFile)
+const unfinishedCleanup = new Set()
 let selfIdentity
 
 // Linux exposes a boot ID and process start ticks directly. On macOS and Windows
@@ -85,8 +86,48 @@ async function staleOwner(pid, identity, marker) {
   }
 }
 
-export async function withCredentialLock(credentialPath, operation) {
-  const directory = `${credentialPath}.lock`
+export async function withCredentialLock(credentialPath, operation, rotation) {
+  // The owner serializes its calls. Reuse its original ticket so peers (including
+  // older versions) cannot exchange the spent grant before it finishes saving.
+  let marker = rotation?.ticket
+  if (marker) {
+    // The owner may have restored a different filesystem while repairing storage.
+    try { await stat(marker) } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+      rotation.ticket = undefined
+      marker = undefined
+    }
+  }
+  marker ??= await acquireTicket(`${credentialPath}.lock`)
+  let failed = false
+  try {
+    return await operation()
+  } catch (error) {
+    failed = true
+    throw error
+  } finally {
+    if (rotation?.pending()) {
+      rotation.ticket = marker
+      if (!marker.endsWith('.pending')) {
+        // Keep the same ticket number and owner. A read-only mount can prevent
+        // this advisory rename; the original ticket still excludes every peer.
+        try {
+          await rename(marker, marker + '.pending')
+          rotation.ticket = marker + '.pending'
+        } catch {}
+      }
+    } else {
+      if (rotation) rotation.ticket = undefined
+      try { await releaseTicket(marker) } catch (error) { if (!failed) throw error }
+    }
+  }
+}
+
+async function acquireTicket(directory) {
+  // Only finished acquisitions are registered. Other tickets in this PID can be live.
+  for (const marker of unfinishedCleanup) {
+    if (path.dirname(marker) === directory) await releaseTicket(marker)
+  }
   selfIdentity ??= processIdentity(process.pid).catch(() => '')
   const identity = await selfIdentity
   const owner = `${process.pid}-${randomUUID()}~${identity}`
@@ -108,17 +149,25 @@ export async function withCredentialLock(credentialPath, operation) {
         if (!other || other === owner || Number(number) > ticket || (Number(number) === ticket && other > owner)) continue
         const pid = Number(other.split('-')[0])
         if (!Number.isSafeInteger(pid) || pid <= 0) continue
+        const otherMarker = path.join(directory, entry)
+        if (unfinishedCleanup.has(otherMarker)) {
+          await releaseTicket(otherMarker)
+          continue
+        }
         if ((checkedUntil.get(other) ?? 0) <= Date.now()) {
-          const otherMarker = path.join(directory, entry)
           if (await staleOwner(pid, other.split('~')[1], otherMarker)) {
             await removeMarker(otherMarker)
             continue
           }
           checkedUntil.set(other, Date.now() + 1000)
         }
+        if (entry.endsWith('.pending')) {
+          const message = 'Another Baimiao MCP instance must finish saving its refreshed credential. Retry after it recovers.'
+          throw Object.assign(new Error(message), { code: 'OAUTH_BUSY', publicMessage: message })
+        }
         waiting = true
       }
-      if (!waiting) return await operation()
+      if (!waiting) return marker
       if (Date.now() >= deadline) {
         throw Object.assign(new Error('Baimiao authorization is busy. Retry the operation.'), {
           code: 'OAUTH_BUSY', publicMessage: 'Baimiao authorization is busy. Retry the operation.',
@@ -126,8 +175,19 @@ export async function withCredentialLock(credentialPath, operation) {
       }
       await delay(40 + Math.random() * 40)
     }
-  } finally {
+  } catch (error) {
+    await releaseTicket(marker).catch(() => {})
+    throw error
+  }
+}
+
+async function releaseTicket(marker) {
+  try {
     await removeMarker(marker)
+    unfinishedCleanup.delete(marker)
+  } catch (error) {
+    unfinishedCleanup.add(marker)
+    throw error
   }
 }
 

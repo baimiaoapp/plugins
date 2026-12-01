@@ -34,7 +34,8 @@ export function createOAuthClient({
   const resource = secureUrl(resource_url, 'OAuth resource URL').href.replace(/\/$/, '')
   let needs_reauthorization = false
   let pendingSave
-  let rejectedAccessToken
+  const rejectedTokens = new Set()
+  const rotationLock = { ticket: undefined, pending: () => Boolean(pendingSave) }
   let pending = Promise.resolve()
   function serialize(operation) {
     const result = pending.then(operation)
@@ -49,7 +50,7 @@ export function createOAuthClient({
       return await storage.withLock(() => {
         entered = true
         return operation()
-      })
+      }, rotationLock)
     } catch (error) {
       if (!entered && pendingSave) throw savePendingError()
       if (!entered && isReadOnlyError(error)) throw readOnlyStoreError()
@@ -61,6 +62,9 @@ export function createOAuthClient({
 
   async function storedCredential() {
     const credential = await storage.read()
+    for (const token of rejectedTokens) {
+      if (token !== credential?.access_token) rejectedTokens.delete(token)
+    }
     // A different writer, logout, or a rename that succeeded before write() threw
     // takes precedence over a recovery based on an older disk snapshot.
     if (pendingSave && !isDeepStrictEqual(credential, pendingSave.previous)) pendingSave = undefined
@@ -102,9 +106,9 @@ export function createOAuthClient({
             }, request_timeout_ms)
           } catch {}
         }
-        pendingSave = undefined
-        rejectedAccessToken = undefined
         await storage.clear()
+        pendingSave = undefined
+        rejectedTokens.clear()
         needs_reauthorization = false
         return { authenticated: false, credentials_removed: true }
       })
@@ -122,18 +126,16 @@ export function createOAuthClient({
     },
 
     noteUnauthorized(rejected_authorization) {
-      return serialize(async () => { rememberRejection(await storedCredential(), rejected_authorization) })
+      return serialize(() => rememberRejection(rejected_authorization))
     },
   }
 
-  function rememberRejection(credential, header) {
-    if (credential && (!header || header === `Bearer ${credential.access_token}`)) {
-      rejectedAccessToken = credential.access_token
-    }
+  function rememberRejection(header) {
+    if (header?.startsWith('Bearer ')) rejectedTokens.add(header.slice(7))
   }
 
   function ensureUsable({ credential, readOnly }) {
-    const rejected = credential.access_token === rejectedAccessToken
+    const rejected = rejectedTokens.has(credential.access_token)
     if (readOnly && (rejected || credential.expires_at <= now())) throw readOnlyStoreError()
     if (rejected) {
       const message = 'The Baimiao service rejected this access token.'
@@ -143,11 +145,13 @@ export function createOAuthClient({
 
   function usableCredential({ unauthorized = false, rejected_authorization } = {}) {
     return serialize(async () => {
+      if (unauthorized) rememberRejection(rejected_authorization)
       const credential = await storedCredential()
-      if (!credential) throw needs_reauthorization ? reauthorizationRequired() : authRequired()
-      if (unauthorized) rememberRejection(credential, rejected_authorization)
-      const valid = validCredentialBoundary(credential, resource, client_id)
-      if (valid && !pendingSave && credential.access_token !== rejectedAccessToken && credential.expires_at > now() + EXPIRY_SKEW_MS) {
+      if (!credential && !rotationLock.ticket) throw needs_reauthorization ? reauthorizationRequired() : authRequired()
+      if (credential && unauthorized && !rejected_authorization) rejectedTokens.add(credential.access_token)
+      const valid = credential && validCredentialBoundary(credential, resource, client_id)
+      if (valid && !rotationLock.ticket && !pendingSave && !rejectedTokens.has(credential.access_token)
+        && credential.expires_at > now() + EXPIRY_SKEW_MS) {
         return { credential }
       }
       try {
@@ -176,7 +180,7 @@ export function createOAuthClient({
         }
       }
       const status = authenticatedStatus(credential)
-      const rejected = credential.access_token === rejectedAccessToken
+      const rejected = rejectedTokens.has(credential.access_token)
       if (readOnly || rejected) {
         return {
           ...status, authenticated: !rejected && credential.expires_at > now(), auto_refresh: !readOnly,
@@ -202,7 +206,7 @@ export function createOAuthClient({
       await clearForReauthorization()
       throw reauthorizationRequired()
     }
-    if (credential.access_token !== rejectedAccessToken && credential.expires_at > now() + EXPIRY_SKEW_MS) return credential
+    if (!rejectedTokens.has(credential.access_token) && credential.expires_at > now() + EXPIRY_SKEW_MS) return credential
 
     // Only a failure before exchange can safely fall back to the existing credential.
     try { await storage.checkRefreshWritable?.() } catch (error) {
@@ -311,7 +315,7 @@ export function createCredentialStore({ credential_path = defaultCredentialPath(
   if (!path.isAbsolute(credential_path)) throw new Error('Credential path must be absolute.')
   return {
     path: credential_path,
-    withLock(operation) { return withCredentialLock(credential_path, operation) },
+    withLock(operation, rotation) { return withCredentialLock(credential_path, operation, rotation) },
     async checkRefreshWritable() {
       await access(credential_path, constants.W_OK)
       await access(path.dirname(credential_path), constants.W_OK)
