@@ -160,6 +160,9 @@ try {
   assert.equal((await rolling_client.status()).login_required, false)
   assert.equal(rotation, 3)
 
+  await testPendingRotation(saved, refresh_fetch)
+  await testRejectedReadOnlyAccess(saved, refresh_fetch)
+  await testRejectedRetry(saved, refresh_fetch)
   await testLinuxLegacyClock()
   await testCredentialPermissions(saved)
   await testReadOnlyCredentials(saved)
@@ -239,7 +242,7 @@ try {
   if (previous_api_base === undefined) delete process.env.BAIMIAO_MCP_API_BASE_URL
   else process.env.BAIMIAO_MCP_API_BASE_URL = previous_api_base
 
-  process.stdout.write(`${JSON.stringify({ ok: true, firstAuthorization: true, chargedBusinessError: true, credentialPermissions: true, linuxLegacyClock: true, rollingExpiry: true, sharedProcesses: true, crashRecovery: true, reusedPid: true, readOnlyCredentials: true, submissionOutcomeUnknown: true, refresh: true, rotation: true, retainedRefreshToken: true, concurrentRefresh: true, single401Retry: true, reauthorize: true, denied: true, tokenRedaction: true })}\n`)
+  process.stdout.write(`${JSON.stringify({ ok: true, firstAuthorization: true, pendingRotation: true, rejectedReadOnlyAccess: true, chargedBusinessError: true, credentialPermissions: true, linuxLegacyClock: true, rollingExpiry: true, sharedProcesses: true, crashRecovery: true, reusedPid: true, readOnlyCredentials: true, submissionOutcomeUnknown: true, refresh: true, rotation: true, retainedRefreshToken: true, concurrentRefresh: true, single401Retry: true, reauthorize: true, denied: true, tokenRedaction: true })}\n`)
 } finally {
   await rm(root, { recursive: true, force: true })
 }
@@ -494,4 +497,165 @@ async function testCredentialPermissions(saved) {
     assert(closed)
     await assert.rejects(client.login(), { code: 'OAUTH_UNSAFE_CREDENTIAL_PERMISSIONS' })
   }
+}
+
+async function testPendingRotation(saved, discoveryFetch) {
+  for (const recovery of ['retry-save', 'force-refresh', 'external-replacement', 'external-logout', 'already-saved']) {
+    const disk = createCredentialStore({ credential_path: path.join(root, recovery, 'oauth.json') })
+    const forced = recovery === 'force-refresh'
+    const original = { ...saved, expires_at: Date.now() + (forced ? 600_000 : 10_000) }
+    await disk.write(original)
+    const nextAccess = randomBytes(32).toString('hex')
+    const nextRefresh = randomBytes(32).toString('hex')
+    let exchanges = 0
+    let writeFails = true
+    let lockFull = false
+    let storeReadOnly = false
+    const client = createOAuthClient({
+      resource_url: resource, client_id: 'test-client',
+      storage: {
+        ...disk,
+        withLock(operation) {
+          if (lockFull) throw Object.assign(new Error('Cannot create lock'), { code: 'ENOSPC' })
+          return disk.withLock(operation)
+        },
+        async checkRefreshWritable() {
+          if (storeReadOnly) throw Object.assign(new Error('Read-only'), { code: 'EROFS' })
+          await disk.checkRefreshWritable()
+        },
+        async write(value) {
+          if (!writeFails || recovery === 'already-saved') await disk.write(value)
+          if (writeFails) throw Object.assign(new Error('Cannot finish saving'), { code: 'EPERM' })
+        },
+      },
+      open_url: () => assert.fail('Unexpected browser login'),
+      fetch_impl: async (url, init) => {
+        if (String(url) !== endpoints.token) return discoveryFetch(url, init)
+        exchanges += 1
+        assert.equal(exchanges, 1, 'Never replay the spent refresh token')
+        return jsonResponse({ access_token: nextAccess, refresh_token: nextRefresh, token_type: 'Bearer', expires_in: 1800 })
+      },
+    })
+    const rotation = forced ? client.refreshAfterUnauthorized(`Bearer ${original.access_token}`) : client.status()
+    await assert.rejects(rotation, { code: 'OAUTH_SAVE_PENDING' })
+    if (recovery === 'already-saved') {
+      assert.equal((await client.status()).authenticated, true)
+    } else {
+      await assert.rejects(client.getAuthorizationHeaders(), { code: 'OAUTH_SAVE_PENDING' })
+      await assert.rejects(client.login(), { code: 'OAUTH_SAVE_PENDING' })
+      assert((await disk.read()).refresh_token === original.refresh_token)
+      writeFails = false
+      if (recovery === 'retry-save') {
+        lockFull = true
+        await assert.rejects(client.status(), { code: 'OAUTH_SAVE_PENDING' })
+        lockFull = false
+        storeReadOnly = true
+        await assert.rejects(client.status(), { code: 'OAUTH_SAVE_PENDING' })
+        assert((await disk.read()).refresh_token === original.refresh_token)
+        storeReadOnly = false
+      }
+      if (recovery === 'external-logout') {
+        await disk.clear()
+        assert.equal((await client.status()).login_required, true)
+        assert.equal(await disk.read(), null)
+      } else if (recovery === 'external-replacement') {
+        const replacement = { ...original, access_token: randomBytes(32).toString('hex'),
+          refresh_token: randomBytes(32).toString('hex'), expires_at: Date.now() + 120_000 }
+        await disk.write(replacement)
+        assert((await client.getAuthorizationHeaders()).authorization === `Bearer ${replacement.access_token}`)
+        assert((await disk.read()).refresh_token === replacement.refresh_token)
+      } else {
+        const [status, headers] = await Promise.all([client.status(), client.getAuthorizationHeaders()])
+        assert.equal(status.login_required, false)
+        assert(headers.authorization === `Bearer ${nextAccess}`)
+        assert((await disk.read()).refresh_token === nextRefresh)
+      }
+    }
+    assert.equal(exchanges, 1)
+  }
+}
+
+async function testRejectedReadOnlyAccess(saved, discoveryFetch) {
+  for (const recovery of ['replace', 'restore-writes']) {
+    const disk = createCredentialStore({ credential_path: path.join(root, recovery, 'oauth.json') })
+    const original = { ...saved, expires_at: Date.now() + 600_000 }
+    await disk.write(original)
+    let readOnly = true
+    let exchanges = 0
+    const replacement = { ...original, access_token: randomBytes(32).toString('hex'), refresh_token: randomBytes(32).toString('hex') }
+    function requireWrites() {
+      if (readOnly) throw Object.assign(new Error('Read-only'), { code: 'EROFS' })
+    }
+    const client = createOAuthClient({
+      resource_url: resource, client_id: 'test-client',
+      storage: { ...disk, checkRefreshWritable: requireWrites, withLock(operation) {
+        if (recovery === 'replace') requireWrites()
+        return disk.withLock(operation)
+      } },
+      open_url: () => assert.fail('Unexpected browser login'),
+      fetch_impl: async (url, init) => {
+        if (String(url) !== endpoints.token) return discoveryFetch(url, init)
+        exchanges += 1
+        return jsonResponse({ access_token: replacement.access_token, refresh_token: replacement.refresh_token, token_type: 'Bearer', expires_in: 1800 })
+      },
+    })
+    let rejections = 0
+    const adapter = createAdapter({ oauth_client: client, fetch_impl: async (_url, init) => {
+      if (init.headers.authorization === `Bearer ${original.access_token}`) {
+        rejections += 1
+        return new Response(null, { status: 401 })
+      }
+      assert(init.headers.authorization === `Bearer ${replacement.access_token}`)
+      return envelope({ task_id: 'existing', status: 'completed' })
+    } })
+    const poll = () => adapter.getTask({ task_id: 'existing' })
+    await assert.rejects(poll(), { code: 'OAUTH_STORE_READ_ONLY' })
+    const status = await client.status()
+    assert.equal(status.authenticated, false)
+    assert.equal(status.login_required, false)
+    assert.equal(status.access_token_rejected, true)
+    assert.deepEqual(await client.login(), status)
+    await assert.rejects(poll(), { code: 'OAUTH_STORE_READ_ONLY' })
+    assert.equal(rejections, 1)
+    assert.equal(exchanges, 0)
+    if (recovery === 'replace') await disk.write(replacement)
+    else readOnly = false
+    assert.equal((await poll()).status, 'completed')
+    await client.refreshAfterUnauthorized(`Bearer ${original.access_token}`)
+    assert.equal((await client.status()).authenticated, true)
+    assert.equal(rejections, 1)
+    assert.equal(exchanges, recovery === 'replace' ? 0 : 1)
+  }
+}
+
+async function testRejectedRetry(saved, discoveryFetch) {
+  const disk = createCredentialStore({ credential_path: path.join(root, 'retry-401', 'oauth.json') })
+  await disk.write({ ...saved, expires_at: Date.now() + 600_000 })
+  let readOnly = false
+  let requests = 0
+  let exchanges = 0
+  const oauth = createOAuthClient({
+    resource_url: resource, client_id: 'test-client', storage: { ...disk, async checkRefreshWritable() {
+      if (readOnly) throw Object.assign(new Error('Read-only'), { code: 'EROFS' })
+    } },
+    fetch_impl: async (url, init) => {
+      if (String(url) !== endpoints.token) return discoveryFetch(url, init)
+      exchanges += 1
+      return jsonResponse({ access_token: randomBytes(32).toString('hex'), refresh_token: randomBytes(32).toString('hex'),
+        token_type: 'Bearer', expires_in: 1800 })
+    },
+  })
+  const adapter = createAdapter({ oauth_client: oauth, fetch_impl: async () => {
+    requests += 1
+    if (requests === 2) readOnly = true
+    return new Response(null, { status: 401 })
+  } })
+  const poll = () => adapter.getTask({ task_id: 'existing' })
+  await assert.rejects(poll(), { code: 'REMOTE_ACCESS_DENIED' })
+  const status = await oauth.status()
+  assert.equal(status.authenticated, false)
+  assert.equal(status.access_token_rejected, true)
+  await assert.rejects(poll(), { code: 'OAUTH_STORE_READ_ONLY' })
+  assert.equal(requests, 2)
+  assert.equal(exchanges, 1)
 }

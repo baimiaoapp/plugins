@@ -37,7 +37,12 @@ access tokens renew on use, including during long batches. In `get_baimiao_auth_
 `access_token_expires_at` (also returned as `expires_at`) describes only the current access token.
 With `reason: "credential_store_read_only"`, the current token is usable until that deadline
 while `authenticated: true`. Once it expires or a call returns `OAUTH_STORE_READ_ONLY`, report that
-the credential owner must enable writes or provide a renewed credential. Keep browser login closed.
+the credential owner must enable writes or provide a renewed credential. If `access_token_rejected: true`,
+the service has already refused this token even if its deadline is in the future. Keep browser login closed.
+
+If `OAUTH_SAVE_PENDING` is returned, the issuer has already refreshed the credential. Keep the MCP
+process running, resolve the storage error, then call `get_baimiao_auth_status` in that same process
+to retry saving the new credential before resuming work.
 For `OAUTH_UNSAFE_CREDENTIAL_PERMISSIONS`, ask the owner to remove group and other write access.
 
 Call `login_baimiao` only when the status reports `login_required: true` or a tool returns

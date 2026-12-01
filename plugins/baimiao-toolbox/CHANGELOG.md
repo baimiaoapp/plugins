@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.4
+
+- Keep rotated OAuth credentials in the running MCP process if saving fails. After storage
+  recovers, retry the save without exchanging the spent refresh token or opening browser login.
+- Stop sending a read-only access token once the service rejects it with HTTP 401. Status reports
+  the rejection even before expiry. Restore write access or supply a renewed credential to resume.
+
 ## 0.6.3
 
 - Treat ambiguous business errors from paid OCR, conversion, and translation submissions as unsafe

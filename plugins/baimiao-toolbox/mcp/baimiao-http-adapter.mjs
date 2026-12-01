@@ -150,7 +150,9 @@ async function requestData(fetch_impl, url, init, timeout_ms, oauth_client) {
   let response = await send(init.headers)
   if (response.status === 401 && typeof oauth_client?.refreshAfterUnauthorized === 'function') {
     await oauth_client.refreshAfterUnauthorized(init.headers.authorization)
-    response = await send({ ...init.headers, ...await getAuthHeaders(oauth_client) })
+    const retryHeaders = { ...init.headers, ...await getAuthHeaders(oauth_client) }
+    response = await send(retryHeaders)
+    if (response.status === 401) await oauth_client.noteUnauthorized?.(retryHeaders.authorization)
   }
   if (!response.ok) {
     if (submission && (response.status === 408 || response.status >= 500)) throw unknownSubmission()
