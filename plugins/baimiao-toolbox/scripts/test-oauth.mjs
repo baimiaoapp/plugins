@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import http from 'node:http'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, unlink, utimes, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -158,6 +158,7 @@ try {
   assert.equal((await rolling_client.status()).login_required, false)
   assert.equal(rotation, 3)
 
+  await testReadOnlyCredentials(saved)
   await testSharedProcesses(saved)
 
   const failed_storage = createCredentialStore({ credential_path: path.join(root, 'failed', 'oauth.json') })
@@ -229,10 +230,11 @@ try {
   const forbidden = createAdapter({ fetch_impl: async () => new Response(null, { status: 403 }), oauth_client: api_oauth })
   await assert.rejects(forbidden.getTask({ task_id: 'forbidden' }), { code: 'REMOTE_ACCESS_DENIED' })
   assert.equal((await api_oauth.status()).login_required, false)
+  await testSubmissionTimeouts(api_fetch, api_oauth)
   if (previous_api_base === undefined) delete process.env.BAIMIAO_MCP_API_BASE_URL
   else process.env.BAIMIAO_MCP_API_BASE_URL = previous_api_base
 
-  process.stdout.write(`${JSON.stringify({ ok: true, firstAuthorization: true, rollingExpiry: true, sharedProcesses: true, crashRecovery: true, refresh: true, rotation: true, retainedRefreshToken: true, concurrentRefresh: true, single401Retry: true, reauthorize: true, denied: true, tokenRedaction: true })}\n`)
+  process.stdout.write(`${JSON.stringify({ ok: true, firstAuthorization: true, rollingExpiry: true, sharedProcesses: true, crashRecovery: true, reusedPid: true, readOnlyCredentials: true, submissionOutcomeUnknown: true, refresh: true, rotation: true, retainedRefreshToken: true, concurrentRefresh: true, single401Retry: true, reauthorize: true, denied: true, tokenRedaction: true })}\n`)
 } finally {
   await rm(root, { recursive: true, force: true })
 }
@@ -277,9 +279,19 @@ async function testSharedProcesses(saved) {
   }
   try {
     await storage.write({ ...saved, issuer: origin, audience: local_resource, expires_at: 0 })
+    const directory = storage.path + '.lock'
+    await mkdir(directory, { recursive: true })
+    const legacy = path.join(directory, `1.${process.pid}-${randomBytes(12).toString('hex')}`)
+    const previousInstance = path.join(directory, `0.${process.pid}-${randomBytes(12).toString('hex')}~1`)
+    await writeFile(legacy, '')
+    await utimes(legacy, new Date(0), new Date(0))
+    await writeFile(previousInstance, '')
     const holder = start('hold-lock')
     const [message] = await once(holder, 'message', { signal: AbortSignal.timeout(10_000) })
     assert.equal(message, 'locked')
+    const markers = await readdir(directory)
+    assert.equal(markers.length, 1, 'Only the live holder should remain after both stale claims are reclaimed')
+    assert(markers[0].includes(`.${holder.pid}-`))
     const stopped = once(holder, 'exit')
     holder.kill('SIGKILL')
     await stopped
@@ -287,7 +299,17 @@ async function testSharedProcesses(saved) {
     const ready = await Promise.all(clients.map(child => once(child, 'message', { signal: AbortSignal.timeout(10_000) })))
     assert(ready.every(([message]) => message === 'ready'))
     const completed = Promise.all(clients.map(child => once(child, 'exit')))
+    await writeFile(legacy, '')
     for (const child of clients) child.send('go')
+    // Wait for both clients to publish tickets behind the live legacy owner.
+    const timeout = AbortSignal.timeout(5000)
+    while ((await readdir(directory)).filter(entry => clients.some(child => entry.includes(`.${child.pid}-`))).length < 2) {
+      timeout.throwIfAborted()
+      await delay(10)
+    }
+    await delay(250)
+    assert.equal(refresh_count, 0, 'A live legacy owner must keep the lock')
+    await unlink(legacy)
     for (const [code] of await completed) assert.equal(code, 0)
     assert.equal(refresh_count, 1)
     assert((await storage.read()).expires_at > Date.now())
@@ -296,4 +318,88 @@ async function testSharedProcesses(saved) {
     server.closeAllConnections()
     await new Promise(resolve => server.close(resolve))
   }
+}
+
+async function testReadOnlyCredentials(saved) {
+  const directory = path.join(root, 'read-only')
+  const storage = createCredentialStore({ credential_path: path.join(directory, 'oauth.json') })
+  const start = Date.now()
+  let now = start
+  let lockAttempts = 0
+  await storage.write({ ...saved, expires_at: start + 60_000 })
+  const before = await readFile(storage.path)
+  await chmod(storage.path, 0o400)
+  await chmod(directory, 0o500)
+  try {
+    const fileClient = createOAuthClient({ storage, resource_url: resource, client_id: 'test-client', now: () => now })
+    assert.equal((await fileClient.status()).authenticated, true)
+    assert.equal((await fileClient.login()).login_required, false)
+    assert((await fileClient.getAuthorizationHeaders()).authorization === `Bearer ${saved.access_token}`)
+    assert.deepEqual(await readdir(directory), ['oauth.json'])
+
+    const client = createOAuthClient({
+      storage: { ...storage, withLock() {
+        lockAttempts += 1
+        throw Object.assign(new Error('Read-only store'), { code: 'EROFS' })
+      } },
+      resource_url: resource, client_id: 'test-client', now: () => now,
+      open_url: () => assert.fail('Unexpected browser login'),
+      fetch_impl: () => assert.fail('Unexpected network call'),
+    })
+    assert.equal((await client.status()).authenticated, true)
+    assert.equal((await client.login()).login_required, false)
+    assert((await client.getAuthorizationHeaders()).authorization === `Bearer ${saved.access_token}`)
+    assert.equal(lockAttempts, 0)
+    now = start + 59_000
+    assert.equal((await client.status()).authenticated, true)
+    now = start + 60_000
+    await assert.rejects(client.getAuthorizationHeaders(), { code: 'EROFS' })
+    let checkedWritable = false
+    const mountedFile = createOAuthClient({
+      storage: {
+        ...storage,
+        withLock(operation) { return operation() },
+        async checkRefreshWritable() {
+          checkedWritable = true
+          throw Object.assign(new Error('Read-only credential'), { code: 'EACCES' })
+        },
+      },
+      resource_url: resource, client_id: 'test-client', now: () => now,
+      fetch_impl: () => assert.fail('Attempted to rotate a read-only credential'),
+    })
+    await assert.rejects(mountedFile.status(), { code: 'EACCES' })
+    assert(checkedWritable)
+    assert((await readFile(storage.path)).equals(before))
+    assert.deepEqual(await readdir(directory), ['oauth.json'])
+  } finally {
+    await chmod(directory, 0o700)
+    await chmod(storage.path, 0o600)
+  }
+}
+
+async function testSubmissionTimeouts(apiFetch, oauth) {
+  const cases = [
+    ['ocr', { kind: 'table' }, '/ocr/table', () => { throw new DOMException('Timed out', 'TimeoutError') }],
+    ['pdf-translate', { target_language: 'zh' }, '/pdf/translate', () => new Response('', { status: 504 })],
+    ['conversion', { format: 'docx' }, '/pdf/convert', () => Response.json({ code: 200, data: {} })],
+    ['conversion', { format: 'docx' }, '/pdf/convert', () => new Response('{', { headers: { 'content-type': 'application/json' } })],
+  ]
+  const input = { data: new Uint8Array([1]), name: 'input', mimeType: 'application/octet-stream', num_pages: 1 }
+  for (const [operation, options, endpoint, lostResponse] of cases) {
+    let paidRequests = 0
+    const adapter = createAdapter({ oauth_client: oauth, fetch_impl: async (url, init) => {
+      if (String(url).endsWith(endpoint)) {
+        paidRequests += 1
+        return lostResponse()
+      }
+      return apiFetch(url, init)
+    } })
+    await assert.rejects(adapter.submit({ operation, input, options }), (error) =>
+      error.code === 'SUBMISSION_OUTCOME_UNKNOWN' && error.details.retryable === false)
+    assert.equal(paidRequests, 1)
+  }
+  const timeout = () => { throw new DOMException('Timed out', 'TimeoutError') }
+  const interrupted = createAdapter({ oauth_client: oauth, fetch_impl: timeout })
+  await assert.rejects(interrupted.getTask({ task_id: 'existing' }), { code: 'REMOTE_TIMEOUT' })
+  await assert.rejects(interrupted.submit({ operation: 'ocr', input, options: { kind: 'text' } }), { code: 'REMOTE_TIMEOUT' })
 }

@@ -141,7 +141,7 @@ export async function createBaimiaoServer({
         return result(request.id, {
           protocolVersion: negotiateProtocolVersion(request.params?.protocolVersion),
           capabilities: { tools: {} },
-          serverInfo: { name: 'baimiao-toolbox', version: '0.6.1' },
+          serverInfo: { name: 'baimiao-toolbox', version: '0.6.2' },
         })
       }
       if (request.method === 'notifications/initialized') return null

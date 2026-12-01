@@ -1,6 +1,6 @@
 {
   "name": "baimiao-toolbox",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Process PDFs, Office documents, scans and AI images locally, with OAuth-authorized cloud OCR, conversion and translation.",
   "author": {
     "name": "Baimiao",

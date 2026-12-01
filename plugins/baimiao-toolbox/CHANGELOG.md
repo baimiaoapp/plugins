@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.2
+
+- Flag uncertain paid OCR, conversion, and translation submissions when a response is lost. The
+  document services skill directs agents to check task history before submitting the file again.
+- Reuse valid OAuth credentials from read-only storage for status checks, login, and cloud calls.
+  Check write access before rotating a refresh token.
+- Recover stale credential locks after PID reuse while respecting active locks from 0.6.1 clients.
+
 ## 0.6.1
 
 - Report whether browser login is required and when the current access token expires. The document

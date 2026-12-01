@@ -59,7 +59,7 @@ export function createAdapter({
       const submitted = await requestData(fetch_impl, new URL(endpoint, api_base_url), {
         method: 'POST', headers: jsonHeaders(current_auth_headers), body: JSON.stringify(body),
       }, request_timeout_ms, oauth_recovery)
-      if (typeof submitted.task_id !== 'string') throw new Error('The Baimiao API returned an invalid task submission.')
+      if (typeof submitted.task_id !== 'string' || !submitted.task_id.trim()) throw unknownSubmission()
       return {
         task_id: submitted.task_id, status: 'queued', stage: 'queued', progress: 0,
         message: 'Task queued.',
@@ -136,18 +136,37 @@ async function* multipartBody(boundary, fields, input) {
 }
 
 async function requestData(fetch_impl, url, init, timeout_ms, oauth_client) {
-  let response = await fetchWithTimeout(fetch_impl, url, { ...init, redirect: 'error' }, timeout_ms)
+  // Only the OCR, conversion and translation submissions POST through requestData.
+  const submission = init.method === 'POST'
+  async function send(headers) {
+    try {
+      return await fetchWithTimeout(fetch_impl, url, { ...init, headers, redirect: 'error' }, timeout_ms)
+    } catch (error) {
+      if (submission) throw unknownSubmission()
+      throw error
+    }
+  }
+
+  let response = await send(init.headers)
   if (response.status === 401 && typeof oauth_client?.refreshAfterUnauthorized === 'function') {
     await oauth_client.refreshAfterUnauthorized(init.headers.authorization)
-    response = await fetchWithTimeout(fetch_impl, url, {
-      ...init, headers: { ...init.headers, ...await getAuthHeaders(oauth_client), }, redirect: 'error',
-    }, timeout_ms)
+    response = await send({ ...init.headers, ...await getAuthHeaders(oauth_client) })
   }
-  if (!response.ok) throw remoteError(response.status)
-  const content_type = response.headers.get('content-type') || ''
-  if (!content_type.includes('application/json')) throw new Error('The Baimiao API returned an invalid response.')
-  const envelope = JSON.parse((await readLimitedBody(response.body, MAX_JSON_BYTES)).toString('utf8'))
+  if (!response.ok) {
+    if (submission && (response.status === 408 || response.status >= 500)) throw unknownSubmission()
+    throw remoteError(response.status)
+  }
+  let envelope
+  try {
+    const content_type = response.headers.get('content-type') || ''
+    if (!content_type.includes('application/json')) throw new Error('The Baimiao API returned an invalid response.')
+    envelope = JSON.parse((await readLimitedBody(response.body, MAX_JSON_BYTES)).toString('utf8'))
+  } catch (error) {
+    if (submission) throw unknownSubmission()
+    throw error
+  }
   if (envelope?.code !== 200 || !envelope.data || typeof envelope.data !== 'object') {
+    if (submission && (envelope?.code == null || envelope.code === 200)) throw unknownSubmission()
     throw publicError('REMOTE_TASK_REJECTED', safeMessage(envelope?.message, 'The Baimiao service rejected the request.'))
   }
   return envelope.data
@@ -269,6 +288,11 @@ function secureDownloadUrl(value) {
 function jsonHeaders(headers) { return { ...headers, 'content-type': 'application/json' } }
 function safeMessage(value, fallback) { return typeof value === 'string' && value ? value.slice(0, 500) : fallback }
 function safeText(value, max_length) { return typeof value === 'string' && value ? value.slice(0, max_length) : undefined }
+function unknownSubmission() {
+  return publicError('SUBMISSION_OUTCOME_UNKNOWN',
+    'The service may already have accepted this paid task. Check the task status or account history. Do not automatically resubmit.',
+    { retryable: false })
+}
 function remoteError(status) {
   if (status === 401 || status === 403) return publicError('REMOTE_ACCESS_DENIED', `The remote service rejected this request (HTTP ${status}).`)
   if (status === 402) return publicError('INSUFFICIENT_CREDITS', 'The Baimiao account does not have enough credits for this task.')

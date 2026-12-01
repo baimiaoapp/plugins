@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { chmod, mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { access, chmod, mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -40,14 +41,16 @@ export function createOAuthClient({
   }
 
   return {
-    login() {
+    async login() {
+      const existing = await currentStatus(usableCredential)
+      if (!existing.login_required) return existing
       return exclusive(async () => {
-        const status = await currentStatus()
+        const status = await currentStatus(currentCredential)
         return status.login_required ? authorizeInBrowser() : status
       })
     },
 
-    status() { return exclusive(currentStatus) },
+    status() { return currentStatus(usableCredential) },
 
     logout() {
       return exclusive(async () => {
@@ -66,11 +69,9 @@ export function createOAuthClient({
       })
     },
 
-    getAuthorizationHeaders() {
-      return exclusive(async () => {
-        const credential = await currentCredential()
-        return { authorization: `Bearer ${credential.access_token}` }
-      })
+    async getAuthorizationHeaders() {
+      const credential = await usableCredential()
+      return { authorization: `Bearer ${credential.access_token}` }
     },
 
     refreshAfterUnauthorized(rejected_authorization) {
@@ -78,9 +79,24 @@ export function createOAuthClient({
     },
   }
 
-  async function currentStatus() {
+  async function usableCredential() {
+    await pending
+    const credential = await storage.read()
+    if (!credential) throw needs_reauthorization ? reauthorizationRequired() : authRequired()
+    const valid = validCredentialBoundary(credential, resource, client_id)
+    if (valid && credential.expires_at > now() + EXPIRY_SKEW_MS) return credential
     try {
-      return authenticatedStatus(await currentCredential())
+      return await exclusive(currentCredential)
+    } catch (error) {
+      // A read-only mount can still use the token during its early-refresh window.
+      if (valid && credential.expires_at > now() && ['EACCES', 'EPERM', 'EROFS'].includes(error.code)) return credential
+      throw error
+    }
+  }
+
+  async function currentStatus(getCredential) {
+    try {
+      return authenticatedStatus(await getCredential())
     } catch (error) {
       if (error.code !== 'AUTH_REQUIRED' && error.code !== 'OAUTH_REAUTH_REQUIRED') throw error
       return {
@@ -100,6 +116,9 @@ export function createOAuthClient({
     const rejected = unauthorized && (!rejected_authorization || rejected_authorization === `Bearer ${credential.access_token}`)
     if (!rejected && credential.expires_at > now() + EXPIRY_SKEW_MS) return credential
 
+    // A successful exchange rotates the server-side refresh token. Check that the
+    // credential can be updated before asking the issuer to invalidate the old one.
+    await storage.checkRefreshWritable?.()
     // Older clients kept the first refresh deadline even after rotation. The issuer
     // decides whether a grant is still usable, including for already-saved credentials.
     const metadata = await discover(fetch_impl, resource, metadata_url, request_timeout_ms)
@@ -192,12 +211,20 @@ export function createCredentialStore({ credential_path = defaultCredentialPath(
   return {
     path: credential_path,
     withLock(operation) { return withCredentialLock(credential_path, operation) },
+    async checkRefreshWritable() {
+      await access(credential_path, constants.W_OK)
+      await access(path.dirname(credential_path), constants.W_OK)
+    },
     async read() {
       let contents
       try {
         const info = await stat(credential_path)
         if (!info.isFile()) return null
-        if (process.platform !== 'win32' && (info.mode & 0o077) !== 0) await chmod(credential_path, 0o600)
+        if (process.platform !== 'win32' && (info.mode & 0o200) && (info.mode & 0o077)) {
+          try { await chmod(credential_path, 0o600) } catch (error) {
+            if (!['EROFS', 'EPERM', 'EACCES'].includes(error.code)) throw error
+          }
+        }
         contents = await readFile(credential_path, 'utf8')
       } catch (error) {
         if (error?.code === 'ENOENT') return null
@@ -207,7 +234,6 @@ export function createCredentialStore({ credential_path = defaultCredentialPath(
         const value = JSON.parse(contents)
         return value && typeof value === 'object' ? value : null
       } catch {
-        await this.clear()
         return null
       }
     },

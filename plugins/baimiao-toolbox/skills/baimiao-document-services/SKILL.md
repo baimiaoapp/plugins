@@ -40,8 +40,14 @@ When `authenticated: true`, continue the task without predicting a logout or sch
 Call `login_baimiao` only when the status reports `login_required: true` or a tool returns
 `AUTH_REQUIRED` or `OAUTH_REAUTH_REQUIRED`. The system browser handles consent and the local
 callback. After successful login, retry the interrupted operation once. If it still requires login
-or the user declines consent, report the outcome and stop the login flow. For a timeout, busy
-credential store, or temporary service error, retry the interrupted operation. Use `logout_baimiao` when the user asks to disconnect the account.
+or the user declines consent, report the outcome and stop the login flow. Use `logout_baimiao` when the user asks to disconnect the account.
+
+Retry status checks and downloads after transient failures. Retry a start tool only when the
+failure confirms the paid request was never accepted, such as an authorization failure before
+submission. If a start call times out, loses its response, or returns `SUBMISSION_OUTCOME_UNKNOWN`,
+the service may already be processing the file. Poll an available task ID or check the account's
+task history. If the outcome cannot be verified, report it and stop. Do not automatically submit
+the file again through MCP or the browser.
 
 If MCP is unavailable, use the browser route documented in the service reference. Browser fallback
 uploads remain user-driven in the UI. Reuse the user's existing browser login; never ask for access
