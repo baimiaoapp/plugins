@@ -52,13 +52,13 @@ const readAnnotations = Object.freeze({ readOnlyHint: true, destructiveHint: fal
 const tools = [
   {
     name: 'login_baimiao',
-    description: 'Authorize this local Baimiao MCP through the system browser using OAuth 2.1 Authorization Code with PKCE.',
+    description: 'Sign in through the system browser only when login_required is true or a tool reports AUTH_REQUIRED or OAUTH_REAUTH_REQUIRED. An existing grant is reused.',
     inputSchema: objectSchema({}),
     annotations: mutationAnnotations,
   },
   {
     name: 'get_baimiao_auth_status',
-    description: 'Check whether this local Baimiao MCP has a current OAuth credential without exposing it.',
+    description: 'Check login_required. Access tokens refresh automatically on use. access_token_expires_at (also returned as expires_at) is the current access token deadline. Continue the task when authenticated.',
     inputSchema: objectSchema({}),
     annotations: { ...readAnnotations, openWorldHint: false },
   },
@@ -141,7 +141,7 @@ export async function createBaimiaoServer({
         return result(request.id, {
           protocolVersion: negotiateProtocolVersion(request.params?.protocolVersion),
           capabilities: { tools: {} },
-          serverInfo: { name: 'baimiao-toolbox', version: '0.6.0' },
+          serverInfo: { name: 'baimiao-toolbox', version: '0.6.1' },
         })
       }
       if (request.method === 'notifications/initialized') return null

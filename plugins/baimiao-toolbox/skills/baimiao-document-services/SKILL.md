@@ -32,9 +32,16 @@ formats, result formats, download limits, translation language codes, or exact w
 
 ## Handle Authentication And Browser Fallback
 
-If MCP returns `AUTH_REQUIRED`, call `login_baimiao`. It opens the system browser for OAuth consent
-and returns through a local callback; never ask the user to copy a code or credential. Retry after
-login. Use `logout_baimiao` when the user asks to disconnect the Baimiao account.
+Continue submissions, polling, and downloads under the existing grant. Access tokens refresh
+automatically on use, including during long batches. In `get_baimiao_auth_status`,
+`access_token_expires_at` (also returned as `expires_at`) describes only the current access token.
+When `authenticated: true`, continue the task without predicting a logout or scheduling a login.
+
+Call `login_baimiao` only when the status reports `login_required: true` or a tool returns
+`AUTH_REQUIRED` or `OAUTH_REAUTH_REQUIRED`. The system browser handles consent and the local
+callback. After successful login, retry the interrupted operation once. If it still requires login
+or the user declines consent, report the outcome and stop the login flow. For a timeout, busy
+credential store, or temporary service error, retry the interrupted operation. Use `logout_baimiao` when the user asks to disconnect the account.
 
 If MCP is unavailable, use the browser route documented in the service reference. Browser fallback
 uploads remain user-driven in the UI. Reuse the user's existing browser login; never ask for access

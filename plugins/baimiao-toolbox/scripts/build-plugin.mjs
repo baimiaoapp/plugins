@@ -14,6 +14,7 @@ const requiredFiles = [
   'mcp/baimiao-server.mjs',
   'mcp/baimiao-http-adapter.mjs',
   'mcp/baimiao-oauth.mjs',
+  'mcp/credential-lock.mjs',
   'skills/baimiao-local-media/SKILL.md',
   'skills/baimiao-local-media/agents/openai.yaml',
   'skills/baimiao-local-media/references/operations.md',

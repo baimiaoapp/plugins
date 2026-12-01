@@ -253,7 +253,7 @@ try {
     },
   })
   const initializedContract = await contractServer.handleRequest({ jsonrpc: '2.0', id: 100, method: 'initialize' })
-  assert.equal(initializedContract.result.serverInfo.version, '0.6.0')
+  assert.equal(initializedContract.result.serverInfo.version, '0.6.1')
   const contractTools = await contractServer.handleRequest({ jsonrpc: '2.0', id: 101, method: 'tools/list' })
   const translationTool = contractTools.result.tools.find((tool) => tool.name === 'start_baimiao_translation')
   assert.deepEqual(translationTool.inputSchema.properties.target_language.enum, [
@@ -730,7 +730,11 @@ try {
     },
   ], { BAIMIAO_MCP_ADAPTER_MODULE: mockAdapter })
   assert.equal(remoteResponses[0].result.structuredContent.authenticated, true)
-  assert.equal(remoteResponses[1].result.structuredContent.authenticated, true)
+  const authStatus = remoteResponses[1].result.structuredContent
+  assert.equal(authStatus.authenticated, true)
+  assert.equal(authStatus.login_required, false)
+  assert.equal(authStatus.auto_refresh, true)
+  assert.equal(authStatus.access_token_expires_at, authStatus.expires_at)
   assert.deepEqual(remoteResponses[2].result.structuredContent, { authenticated: false, credentials_removed: true })
   assert.equal(remoteResponses[3].result.structuredContent.task_id, 'mock-task-1')
   assert.equal(remoteResponses[3].result.structuredContent.status, 'queued')

@@ -6,6 +6,8 @@ import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 
+import { withCredentialLock } from './credential-lock.mjs'
+
 const DEFAULT_RESOURCE = 'https://pdf.baimiaoapp.com/api/web/mcp'
 const DEFAULT_CLIENT_ID = 'baimiao-toolbox'
 const DEFAULT_SCOPE = 'documents:process'
@@ -28,151 +30,160 @@ export function createOAuthClient({
 } = {}) {
   if (typeof fetch_impl !== 'function') throw new Error('OAuth requires a Fetch-compatible Node.js runtime.')
   const resource = secureUrl(resource_url, 'OAuth resource URL').href.replace(/\/$/, '')
-  let refresh_promise
   let needs_reauthorization = false
-
-  return {
-    async login() {
-      const metadata = await discover(fetch_impl, resource, metadata_url, request_timeout_ms)
-      const verifier = base64url(random_bytes(32))
-      const challenge = base64url(await cryptoDigest(verifier))
-      const state = base64url(random_bytes(32))
-      const callback = await createLoopbackCallback({ state, timeout_ms: callback_timeout_ms })
-      const authorize_url = new URL(metadata.authorization_endpoint)
-      authorize_url.search = new URLSearchParams({
-        response_type: 'code', client_id, redirect_uri: callback.redirect_uri,
-        scope: DEFAULT_SCOPE, state, code_challenge: challenge,
-        code_challenge_method: 'S256', resource,
-      }).toString()
-
-      try {
-        await open_url(authorize_url.href)
-        const code = await callback.wait_for_code
-        const token = await exchangeCode(fetch_impl, metadata, {
-          code, client_id, redirect_uri: callback.redirect_uri, verifier, resource,
-        }, request_timeout_ms)
-        const expires_at = now() + token.expires_in * 1000
-        const refresh_expires_at = now() + (token.refresh_token_expires_in || DEFAULT_REFRESH_LIFETIME_MS / 1000) * 1000
-        await storage.write({
-          access_token: token.access_token,
-          refresh_token: token.refresh_token,
-          refresh_expires_at,
-          client_id,
-          token_type: token.token_type,
-          expires_at,
-          scope: token.scope || DEFAULT_SCOPE,
-          issuer: metadata.issuer,
-          audience: resource,
-        })
-        needs_reauthorization = false
-        return { authenticated: true, expires_at: new Date(expires_at).toISOString(), scope: token.scope || DEFAULT_SCOPE }
-      } catch (error) {
-        callback.cancel()
-        throw sanitizeOAuthError(error)
-      }
-    },
-
-    async status() {
-      const credential = await storage.read()
-      if (!credential) return { authenticated: false, ...(needs_reauthorization ? { reason: 'reauthorize' } : {}) }
-      if (!validCredentialBoundary(credential, resource, client_id)) {
-        await storage.clear()
-        return { authenticated: false, reason: 'reauthorize' }
-      }
-      if (credential.expires_at <= now() + EXPIRY_SKEW_MS) {
-        try {
-          await refresh()
-        } catch (error) {
-          if (error?.code === 'OAUTH_REAUTH_REQUIRED') return { authenticated: false, reason: 'reauthorize' }
-          throw error
-        }
-      }
-      const current = await storage.read()
-      return {
-        authenticated: true,
-        expires_at: new Date(current.expires_at).toISOString(),
-        scope: current.scope,
-      }
-    },
-
-    async logout() {
-      const credential = await storage.read()
-      if (credential && validCredentialBoundary(credential, resource, client_id)) {
-        try {
-          const metadata = await discover(fetch_impl, resource, metadata_url, request_timeout_ms)
-          await revokeToken(fetch_impl, metadata.revocation_endpoint, {
-            token: credential.refresh_token, client_id: credential.client_id, resource,
-          }, request_timeout_ms)
-        } catch {}
-      }
-      await storage.clear()
-      needs_reauthorization = false
-      return { authenticated: false, credentials_removed: true }
-    },
-
-    async getAuthorizationHeaders() {
-      const credential = await storage.read()
-      if (!credential || !validCredentialBoundary(credential, resource, client_id)) {
-        await storage.clear()
-        throw authRequired()
-      }
-      if (credential.expires_at <= now() + EXPIRY_SKEW_MS) await refresh()
-      const current = await storage.read()
-      if (!current || !validCredentialBoundary(current, resource, client_id)) throw authRequired()
-      return { authorization: `Bearer ${current.access_token}` }
-    },
-
-    async refreshAfterUnauthorized() { await refresh(true) },
+  let pending = Promise.resolve()
+  // In-memory stores used by embedders can serialize locally. The file store also locks across processes.
+  function exclusive(operation) {
+    const result = pending.then(() => storage.withLock ? storage.withLock(operation) : operation())
+    pending = result.catch(() => {})
+    return result
   }
 
-  async function refresh(force = false) {
-    if (refresh_promise) return refresh_promise
-    refresh_promise = (async () => {
-      const credential = await storage.read()
-      if (!credential || !validCredentialBoundary(credential, resource, client_id) || typeof credential.refresh_token !== 'string' || !credential.refresh_token) {
-        await storage.clear()
-        throw authRequired()
-      }
-      if (!force && credential.expires_at > now() + EXPIRY_SKEW_MS) return credential
-      if (Number.isFinite(credential.refresh_expires_at) && credential.refresh_expires_at <= now()) {
-        await clearForReauthorization()
-        throw reauthorizationRequired()
-      }
-      const metadata = await discover(fetch_impl, resource, metadata_url, request_timeout_ms)
-      let token
-      try {
-        token = await exchangeRefresh(fetch_impl, metadata, {
-          refresh_token: credential.refresh_token, client_id: credential.client_id || client_id, resource,
-        }, request_timeout_ms)
-      } catch (error) {
-        if (error?.code === 'OAUTH_REAUTH_REQUIRED') await clearForReauthorization()
-        throw error
-      }
-      const expires_at = now() + token.expires_in * 1000
-      const refresh_expires_at = Number.isSafeInteger(token.refresh_token_expires_in) && token.refresh_token_expires_in > 0
-        ? now() + token.refresh_token_expires_in * 1000
-        : credential.refresh_expires_at
-      await storage.write({
-        ...credential,
-        access_token: token.access_token,
-        refresh_token: token.refresh_token || credential.refresh_token,
-        expires_at,
-        refresh_expires_at,
-        client_id: credential.client_id || client_id,
-        token_type: token.token_type,
-        scope: token.scope || credential.scope || DEFAULT_SCOPE,
+  return {
+    login() {
+      return exclusive(async () => {
+        const status = await currentStatus()
+        return status.login_required ? authorizeInBrowser() : status
       })
-      return await storage.read()
-    })()
-    try { return await refresh_promise } catch (error) {
-      if (error?.code === 'OAUTH_REAUTH_REQUIRED') throw error
+    },
+
+    status() { return exclusive(currentStatus) },
+
+    logout() {
+      return exclusive(async () => {
+        const credential = await storage.read()
+        if (credential && validCredentialBoundary(credential, resource, client_id)) {
+          try {
+            const metadata = await discover(fetch_impl, resource, metadata_url, request_timeout_ms)
+            await revokeToken(fetch_impl, metadata.revocation_endpoint, {
+              token: credential.refresh_token, client_id: credential.client_id, resource,
+            }, request_timeout_ms)
+          } catch {}
+        }
+        await storage.clear()
+        needs_reauthorization = false
+        return { authenticated: false, credentials_removed: true }
+      })
+    },
+
+    getAuthorizationHeaders() {
+      return exclusive(async () => {
+        const credential = await currentCredential()
+        return { authorization: `Bearer ${credential.access_token}` }
+      })
+    },
+
+    refreshAfterUnauthorized(rejected_authorization) {
+      return exclusive(async () => { await currentCredential(rejected_authorization, true) })
+    },
+  }
+
+  async function currentStatus() {
+    try {
+      return authenticatedStatus(await currentCredential())
+    } catch (error) {
+      if (error.code !== 'AUTH_REQUIRED' && error.code !== 'OAUTH_REAUTH_REQUIRED') throw error
+      return {
+        authenticated: false, login_required: true,
+        reason: error.code === 'OAUTH_REAUTH_REQUIRED' ? 'reauthorize' : 'not_signed_in',
+      }
+    }
+  }
+
+  async function currentCredential(rejected_authorization, unauthorized = false) {
+    const credential = await storage.read()
+    if (!credential) throw needs_reauthorization ? reauthorizationRequired() : authRequired()
+    if (!validCredentialBoundary(credential, resource, client_id)) {
+      await clearForReauthorization()
+      throw reauthorizationRequired()
+    }
+    const rejected = unauthorized && (!rejected_authorization || rejected_authorization === `Bearer ${credential.access_token}`)
+    if (!rejected && credential.expires_at > now() + EXPIRY_SKEW_MS) return credential
+
+    // Older clients kept the first refresh deadline even after rotation. The issuer
+    // decides whether a grant is still usable, including for already-saved credentials.
+    const metadata = await discover(fetch_impl, resource, metadata_url, request_timeout_ms)
+    let token
+    try {
+      token = await exchangeRefresh(fetch_impl, metadata, {
+        refresh_token: credential.refresh_token, client_id, resource,
+      }, request_timeout_ms)
+    } catch (error) {
+      if (error.code === 'OAUTH_REAUTH_REQUIRED') await clearForReauthorization()
       throw sanitizeOAuthError(error)
-    } finally { refresh_promise = undefined }
+    }
+    let refresh_expires_at = credential.refresh_expires_at
+    if (Number.isSafeInteger(token.refresh_token_expires_in) && token.refresh_token_expires_in > 0) {
+      refresh_expires_at = now() + token.refresh_token_expires_in * 1000
+    } else if (token.refresh_token && token.refresh_token !== credential.refresh_token) {
+      refresh_expires_at = now() + DEFAULT_REFRESH_LIFETIME_MS
+    }
+    const current = {
+      ...credential,
+      access_token: token.access_token,
+      refresh_token: token.refresh_token || credential.refresh_token,
+      expires_at: now() + token.expires_in * 1000,
+      refresh_expires_at,
+      token_type: token.token_type,
+      scope: token.scope || credential.scope,
+    }
+    await storage.write(current)
+    needs_reauthorization = false
+    return current
   }
 
   async function clearForReauthorization() {
     needs_reauthorization = true
     await storage.clear()
+  }
+
+  async function authorizeInBrowser() {
+    const metadata = await discover(fetch_impl, resource, metadata_url, request_timeout_ms)
+    const verifier = base64url(random_bytes(32))
+    const challenge = base64url(await cryptoDigest(verifier))
+    const state = base64url(random_bytes(32))
+    const callback = await createLoopbackCallback({ state, timeout_ms: callback_timeout_ms })
+    const authorize_url = new URL(metadata.authorization_endpoint)
+    authorize_url.search = new URLSearchParams({
+      response_type: 'code', client_id, redirect_uri: callback.redirect_uri,
+      scope: DEFAULT_SCOPE, state, code_challenge: challenge,
+      code_challenge_method: 'S256', resource,
+    }).toString()
+
+    try {
+      await open_url(authorize_url.href)
+      const code = await callback.wait_for_code
+      const token = await exchangeCode(fetch_impl, metadata, {
+        code, client_id, redirect_uri: callback.redirect_uri, verifier, resource,
+      }, request_timeout_ms)
+      const expires_at = now() + token.expires_in * 1000
+      const refresh_expires_at = now() + (token.refresh_token_expires_in || DEFAULT_REFRESH_LIFETIME_MS / 1000) * 1000
+      const credential = {
+        access_token: token.access_token,
+        refresh_token: token.refresh_token,
+        refresh_expires_at,
+        client_id,
+        token_type: token.token_type,
+        expires_at,
+        scope: token.scope || DEFAULT_SCOPE,
+        issuer: metadata.issuer,
+        audience: resource,
+      }
+      await storage.write(credential)
+      needs_reauthorization = false
+      return authenticatedStatus(credential)
+    } catch (error) {
+      callback.cancel()
+      throw sanitizeOAuthError(error)
+    }
+  }
+}
+
+function authenticatedStatus(credential) {
+  const access_token_expires_at = new Date(credential.expires_at).toISOString()
+  return {
+    authenticated: true, login_required: false, auto_refresh: true,
+    access_token_expires_at, expires_at: access_token_expires_at, scope: credential.scope,
   }
 }
 
@@ -180,6 +191,7 @@ export function createCredentialStore({ credential_path = defaultCredentialPath(
   if (!path.isAbsolute(credential_path)) throw new Error('Credential path must be absolute.')
   return {
     path: credential_path,
+    withLock(operation) { return withCredentialLock(credential_path, operation) },
     async read() {
       let contents
       try {
@@ -316,9 +328,9 @@ async function requestJson(fetch_impl, url, init = {}, timeout_ms = DEFAULT_REQU
   if (!response.ok) {
     let payload = null
     try { payload = await response.json() } catch {}
-    if (payload?.error === 'invalid_grant' || payload?.error === 'invalid_token' || payload?.error === 'invalid_client') throw reauthorizationRequired()
     if (response.status >= 500) throw Object.assign(new Error('Baimiao OAuth service is temporarily unavailable.'), { code: 'OAUTH_SERVER_ERROR', publicMessage: 'Baimiao OAuth service is temporarily unavailable. Please retry.' })
-    if (response.status === 401 || response.status === 403) throw authRequired()
+    if (init.body instanceof URLSearchParams && init.body.get('grant_type') === 'refresh_token'
+      && (payload?.error === 'invalid_grant' || payload?.error === 'invalid_token')) throw reauthorizationRequired()
     throw new Error('OAuth request failed.')
   }
   if (!(response.headers.get('content-type') || '').includes('application/json')) throw new Error('OAuth server returned an invalid response.')

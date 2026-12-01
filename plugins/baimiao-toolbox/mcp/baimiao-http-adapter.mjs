@@ -8,7 +8,6 @@ import { pathToFileURL } from 'node:url'
 import { createOAuthClient } from './baimiao-oauth.mjs'
 
 const DEFAULT_API_BASE_URL = 'https://pdf.baimiaoapp.com/api/web/'
-const LOGIN_URL = 'https://pdf.baimiaoapp.com/'
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 const DEFAULT_UPLOAD_TIMEOUT_MS = 120_000
 const DEFAULT_DOWNLOAD_TIMEOUT_MS = 120_000
@@ -139,7 +138,7 @@ async function* multipartBody(boundary, fields, input) {
 async function requestData(fetch_impl, url, init, timeout_ms, oauth_client) {
   let response = await fetchWithTimeout(fetch_impl, url, { ...init, redirect: 'error' }, timeout_ms)
   if (response.status === 401 && typeof oauth_client?.refreshAfterUnauthorized === 'function') {
-    await oauth_client.refreshAfterUnauthorized()
+    await oauth_client.refreshAfterUnauthorized(init.headers.authorization)
     response = await fetchWithTimeout(fetch_impl, url, {
       ...init, headers: { ...init.headers, ...await getAuthHeaders(oauth_client), }, redirect: 'error',
     }, timeout_ms)
@@ -271,7 +270,7 @@ function jsonHeaders(headers) { return { ...headers, 'content-type': 'applicatio
 function safeMessage(value, fallback) { return typeof value === 'string' && value ? value.slice(0, 500) : fallback }
 function safeText(value, max_length) { return typeof value === 'string' && value ? value.slice(0, max_length) : undefined }
 function remoteError(status) {
-  if (status === 401 || status === 403) return publicError('AUTH_REQUIRED', 'Baimiao authorization is required or has expired. Run login_baimiao and retry.', { login_url: LOGIN_URL })
+  if (status === 401 || status === 403) return publicError('REMOTE_ACCESS_DENIED', `The remote service rejected this request (HTTP ${status}).`)
   if (status === 402) return publicError('INSUFFICIENT_CREDITS', 'The Baimiao account does not have enough credits for this task.')
   if (status === 413) return publicError('FILE_TOO_LARGE', 'The input file exceeds the remote service limit.')
   if (status === 404) return publicError('TASK_NOT_FOUND', 'The Baimiao task was not found.')

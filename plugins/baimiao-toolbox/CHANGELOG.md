@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.1
+
+- Report whether browser login is required and when the current access token expires. The document
+  services skill now explains automatic renewal during long tasks. Calling login again reuses a valid grant.
+- Fix unnecessary reauthorization at the original 30-day cutoff, including for credentials saved by older versions.
+- Coordinate refreshes across MCP processes sharing a credential. Concurrent requests and delayed
+  HTTP 401 responses reuse the refreshed access token.
+
 ## 0.6.0
 
 - Add local DOCX/PPTX-to-PDF, document scanning and six enhancement modes, scanned PDF generation,

@@ -6,9 +6,14 @@ const tasks = new Map()
 let nextTask = 1
 
 export function createAdapter() {
+  const access_token_expires_at = '2099-01-01T00:00:00.000Z'
+  const status = {
+    authenticated: true, login_required: false, auto_refresh: true,
+    access_token_expires_at, expires_at: access_token_expires_at, scope: 'documents:process',
+  }
   return {
-    async login() { return { authenticated: true, expires_at: '2099-01-01T00:00:00.000Z', scope: 'documents:process' } },
-    async authStatus() { return { authenticated: true, expires_at: '2099-01-01T00:00:00.000Z', scope: 'documents:process' } },
+    async login() { return status },
+    async authStatus() { return status },
     async logout() { return { authenticated: false, credentials_removed: true } },
     async submit(request) {
       if (process.env.BAIMIAO_MCP_MOCK_AUTH_REQUIRED === '1') {

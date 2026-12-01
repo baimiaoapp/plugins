@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict'
+import { fork } from 'node:child_process'
+import { once } from 'node:events'
+import http from 'node:http'
+import { setTimeout as delay } from 'node:timers/promises'
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import os from 'node:os'
@@ -62,7 +66,13 @@ try {
       assert.equal((await fetch(callback)).status, 200)
     },
   })
-  assert.equal((await oauth.login()).authenticated, true)
+  assert.deepEqual(await oauth.status(), { authenticated: false, login_required: true, reason: 'not_signed_in' })
+  const login_status = await oauth.login()
+  assert.equal(login_status.login_required, false)
+  assert.equal(login_status.auto_refresh, true)
+  assert.equal(login_status.access_token_expires_at, login_status.expires_at)
+  assert.deepEqual(await oauth.status(), login_status)
+  assert.deepEqual(await oauth.login(), login_status)
   assert.equal(code_requests, 1)
   const saved = await storage.read()
   assert.deepEqual(Object.keys(saved).sort(), ['access_token', 'audience', 'client_id', 'expires_at', 'issuer', 'refresh_expires_at', 'refresh_token', 'scope', 'token_type'])
@@ -73,7 +83,7 @@ try {
   const legacy_storage = createCredentialStore({ credential_path: path.join(root, 'legacy', 'oauth.json') })
   await legacy_storage.write({ ...saved, client_id: 'baimiao-stdio', scope: 'mcp:tools' })
   const migrated_oauth = createOAuthClient({ fetch_impl, storage: legacy_storage, resource_url: resource, client_id: 'test-client' })
-  assert.deepEqual(await migrated_oauth.status(), { authenticated: false, reason: 'reauthorize' })
+  assert.deepEqual(await migrated_oauth.status(), { authenticated: false, login_required: true, reason: 'reauthorize' })
   assert.equal(await legacy_storage.read(), null)
 
   assert.deepEqual(await oauth.logout(), { authenticated: false, credentials_removed: true })
@@ -124,6 +134,32 @@ try {
   assert.equal((await refresh_storage.read()).refresh_token, refresh_one)
   assert.equal((await refresh_storage.read()).refresh_expires_at, retained_refresh_expiry)
 
+  // The deployed issuer rotates on refresh and may omit the refresh TTL. Exercise
+  // day 29, the original day-30 cutoff, and a credential saved by the previous client.
+  const day = 86_400_000
+  const original_deadline = now + day
+  let rotation = 0
+  const rolling_client = createOAuthClient({
+    storage: refresh_storage, resource_url: resource, client_id: 'test-client', now: () => now,
+    open_url: async () => { throw new Error('Unexpected interactive login') },
+    fetch_impl: async (url, init) => {
+      if (String(url) !== endpoints.token) return refresh_fetch(url, init)
+      rotation += 1
+      return jsonResponse({ access_token: randomBytes(24).toString('hex'), refresh_token: randomBytes(32).toString('hex'), token_type: 'Bearer', expires_in: 1800 })
+    },
+  })
+  await refresh_storage.write({ ...saved, expires_at: now, refresh_expires_at: original_deadline })
+  assert.equal((await rolling_client.status()).login_required, false)
+  assert.equal((await refresh_storage.read()).refresh_expires_at, now + 30 * day)
+  now = original_deadline + 1000
+  assert.equal((await rolling_client.login()).login_required, false)
+  const legacy = await refresh_storage.read()
+  await refresh_storage.write({ ...legacy, expires_at: now, refresh_expires_at: original_deadline })
+  assert.equal((await rolling_client.status()).login_required, false)
+  assert.equal(rotation, 3)
+
+  await testSharedProcesses(saved)
+
   const failed_storage = createCredentialStore({ credential_path: path.join(root, 'failed', 'oauth.json') })
   await failed_storage.write({ ...saved, expires_at: now + 1 })
   const failed_oauth = createOAuthClient({
@@ -134,6 +170,21 @@ try {
   })
   await assert.rejects(failed_oauth.getAuthorizationHeaders(), (error) => error.code === 'OAUTH_REAUTH_REQUIRED' && !error.message.includes(refresh_one))
   assert.equal(await failed_storage.read(), null)
+
+  assert.deepEqual(await failed_oauth.status(), { authenticated: false, login_required: true, reason: 'reauthorize' })
+  for (const [status, error] of [[503, 'temporarily_unavailable'], [401, 'invalid_client']]) {
+    const before = { ...saved, expires_at: now }
+    await failed_storage.write(before)
+    const unavailable = createOAuthClient({
+      storage: failed_storage, resource_url: resource, client_id: 'test-client', now: () => now,
+      fetch_impl: async (url, init) => String(url) === endpoints.token
+        ? Response.json({ error }, { status }) : refresh_fetch(url, init),
+      open_url: async () => { throw new Error('Unexpected browser authorization') },
+    })
+    const expected = status === 503 ? 'OAUTH_SERVER_ERROR' : 'OAUTH_FAILED'
+    await assert.rejects(unavailable.login(), { code: expected })
+    assert.deepEqual(await failed_storage.read(), before)
+  }
 
   const denied = createOAuthClient({ fetch_impl, storage: createCredentialStore({ credential_path: path.join(root, 'denied', 'oauth.json') }), resource_url: resource, open_url: async (authorization_url) => {
     const url = new URL(authorization_url)
@@ -173,10 +224,15 @@ try {
   assert.equal(task.status, 'completed')
   assert.equal(api_refreshes, 1)
   assert.equal(sign_calls, 2, '401 retries the original request once')
+  await api_oauth.refreshAfterUnauthorized(`Bearer ${access_one}`)
+  assert.equal(api_refreshes, 1, 'A late 401 for the previous access token reuses the rotated credential')
+  const forbidden = createAdapter({ fetch_impl: async () => new Response(null, { status: 403 }), oauth_client: api_oauth })
+  await assert.rejects(forbidden.getTask({ task_id: 'forbidden' }), { code: 'REMOTE_ACCESS_DENIED' })
+  assert.equal((await api_oauth.status()).login_required, false)
   if (previous_api_base === undefined) delete process.env.BAIMIAO_MCP_API_BASE_URL
   else process.env.BAIMIAO_MCP_API_BASE_URL = previous_api_base
 
-  process.stdout.write(`${JSON.stringify({ ok: true, firstAuthorization: true, refresh: true, rotation: true, retainedRefreshToken: true, concurrentRefresh: true, single401Retry: true, reauthorize: true, denied: true, tokenRedaction: true })}\n`)
+  process.stdout.write(`${JSON.stringify({ ok: true, firstAuthorization: true, rollingExpiry: true, sharedProcesses: true, crashRecovery: true, refresh: true, rotation: true, retainedRefreshToken: true, concurrentRefresh: true, single401Retry: true, reauthorize: true, denied: true, tokenRedaction: true })}\n`)
 } finally {
   await rm(root, { recursive: true, force: true })
 }
@@ -187,3 +243,57 @@ function metadata() {
 function jsonResponse(value) { return new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } }) }
 function envelope(value) { return jsonResponse({ code: 200, data: value }) }
 function challengeFor(verifier) { return createHash('sha256').update(verifier, 'ascii').digest('base64url') }
+
+async function testSharedProcesses(saved) {
+  const storage = createCredentialStore({ credential_path: path.join(root, 'processes', 'oauth.json') })
+  let refresh_count = 0
+  const server = http.createServer(async (request, response) => {
+    response.setHeader('content-type', 'application/json')
+    if (request.url.endsWith('oauth-protected-resource')) {
+      response.end(JSON.stringify({ resource: local_resource, authorization_servers: [origin] }))
+    } else if (request.url.endsWith('oauth-authorization-server')) {
+      response.end(JSON.stringify({ ...metadata(), issuer: origin, token_endpoint: origin + '/token' }))
+    } else if (request.url === '/token') {
+      const first = ++refresh_count === 1
+      await delay(200)
+      response.statusCode = first ? 200 : 400
+      response.end(JSON.stringify(first ? {
+        access_token: randomBytes(24).toString('hex'), refresh_token: randomBytes(32).toString('hex'),
+        token_type: 'Bearer', expires_in: 1800,
+      } : { error: 'invalid_grant' }))
+    } else {
+      response.writeHead(404).end()
+    }
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const origin = `http://127.0.0.1:${server.address().port}`
+  const local_resource = origin + '/mcp'
+  const children = []
+  function start(operation) {
+    const child = fork(new URL('./fixtures/oauth-process.mjs', import.meta.url), [operation, storage.path, local_resource], { timeout: 10_000 })
+    children.push(child)
+    return child
+  }
+  try {
+    await storage.write({ ...saved, issuer: origin, audience: local_resource, expires_at: 0 })
+    const holder = start('hold-lock')
+    const [message] = await once(holder, 'message', { signal: AbortSignal.timeout(10_000) })
+    assert.equal(message, 'locked')
+    const stopped = once(holder, 'exit')
+    holder.kill('SIGKILL')
+    await stopped
+    const clients = [start('status'), start('status')]
+    const ready = await Promise.all(clients.map(child => once(child, 'message', { signal: AbortSignal.timeout(10_000) })))
+    assert(ready.every(([message]) => message === 'ready'))
+    const completed = Promise.all(clients.map(child => once(child, 'exit')))
+    for (const child of clients) child.send('go')
+    for (const [code] of await completed) assert.equal(code, 0)
+    assert.equal(refresh_count, 1)
+    assert((await storage.read()).expires_at > Date.now())
+  } finally {
+    for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill()
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+  }
+}

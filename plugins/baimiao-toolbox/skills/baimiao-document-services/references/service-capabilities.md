@@ -25,8 +25,8 @@ credit use before calling; the OAuth grant supplies upload consent, so there is 
 confirmation field. Start calls return immediately with a task ID. Poll `get_baimiao_task`, then
 use `save_baimiao_result` with a new absolute path for a completed file result. Never place
 authentication or upload-signature data in tool arguments.
-When authentication is required, call `login_baimiao` and let the user approve access in the
-system browser. Never ask the user to paste a token or authorization code. `logout_baimiao` removes
+Access tokens refresh automatically. Call `login_baimiao` only for `login_required: true`,
+`AUTH_REQUIRED`, or `OAUTH_REAUTH_REQUIRED`. The user approves access in the system browser. Never ask the user to paste a token or authorization code. `logout_baimiao` removes
 the locally stored OAuth credential.
 
 OCR inputs may be PNG, JPEG, WebP, BMP, HEIC/HEIF, or TIFF; do not submit PDFs to OCR. The Plugin
